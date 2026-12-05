@@ -1,6 +1,9 @@
-name: Build PanVK kbase + KRAID (Debian 13 arm64)
+name: Build PanVK kbase + Zink (Debian 13 arm64)
 
 on:
+  push:
+    branches:
+      - port/g720-mc7-vulkan-zink
   workflow_dispatch:
 
 jobs:
@@ -30,9 +33,11 @@ jobs:
             rustc cargo bindgen \
             libdrm-dev libelf-dev libexpat1-dev zlib1g-dev libzstd-dev \
             libudev-dev libvulkan-dev \
+            libglvnd-dev \
             libwayland-dev wayland-protocols libwayland-egl-backend-dev \
             libx11-dev libx11-xcb-dev libxrandr-dev libxshmfence-dev \
-            libxcb1-dev libxcb-dri3-dev libxcb-present-dev libxcb-randr0-dev \
+            libxcb1-dev libxcb-dri2-0-dev libxcb-dri3-dev libxcb-glx0-dev \
+            libxcb-present-dev libxcb-randr0-dev \
             libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev libxcb-keysyms1-dev \
             x11proto-dev
           rustc --version
@@ -47,40 +52,45 @@ jobs:
           meson setup build-${{ matrix.profile }} \
             ${{ matrix.meson_args }} \
             -Dvulkan-drivers=panfrost \
-            -Dgallium-drivers= \
+            -Dgallium-drivers=zink \
             -Dplatforms=x11,wayland \
             -Dpanfrost-kmds=kbase,panthor \
             -Dpanfrost-rust=true \
             -Dpanfrost-disassemble=true \
-            -Degl=disabled -Dglx=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled \
+            -Degl=enabled -Dglx=dri -Dopengl=true -Dgles1=disabled -Dgles2=enabled \
+            -Dglvnd=enabled \
             -Dllvm=enabled \
             -Dbuild-tests=true \
             -Dvalgrind=disabled \
             -Dprefix=/usr/local \
             -Dlibdir=lib/aarch64-linux-gnu
 
-      - name: Compile PanVK + KRAID (${{ matrix.profile }})
+      - name: Compile PanVK + Zink (${{ matrix.profile }})
         run: |
-          ninja -C build-${{ matrix.profile }} -j$(nproc) \
-            src/panfrost/vulkan/libvulkan_panfrost.so
+          ninja -C build-${{ matrix.profile }} -j$(nproc)
 
       - name: Run arm64 unit tests (${{ matrix.profile }})
         run: |
           meson test -C build-${{ matrix.profile }} --print-errorlogs --suite pan-kmod-host
           meson test -C build-${{ matrix.profile }} --print-errorlogs bifrost_tests valhall_tests kraid_test
 
-      - name: Verify runtime deps and package artifact (${{ matrix.profile }})
+      - name: Verify Vulkan and Gallium artifacts (${{ matrix.profile }})
         run: |
           mkdir -p out
           cp build-${{ matrix.profile }}/src/panfrost/vulkan/libvulkan_panfrost.so \
-             out/libvulkan_panfrost-kraid-${{ matrix.profile }}.so
-          readelf -d out/libvulkan_panfrost-kraid-${{ matrix.profile }}.so | grep NEEDED
-          sha256sum out/libvulkan_panfrost-kraid-${{ matrix.profile }}.so | tee out/SHA256SUMS
+             out/libvulkan_panfrost-${{ matrix.profile }}.so
+          find build-${{ matrix.profile }}/src/gallium/targets/dri \
+            -maxdepth 1 -type f -name 'libgallium*.so' -exec cp {} out/ \;
+          test -n "$(find out -maxdepth 1 -name 'libgallium*.so' -print -quit)"
+          readelf -d out/libvulkan_panfrost-${{ matrix.profile }}.so | grep NEEDED
+          find out -maxdepth 1 -type f -name 'libgallium*.so' \
+            -exec sh -c 'readelf -d "$1" | grep NEEDED' sh {} \;
+          sha256sum out/*.so | tee out/SHA256SUMS
           ls -lh out/
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: panvk-kbase-kraid-${{ matrix.profile }}-arm64
+          name: panvk-kbase-zink-${{ matrix.profile }}-arm64
           path: out/
           retention-days: 7

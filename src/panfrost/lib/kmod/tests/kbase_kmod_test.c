@@ -1222,6 +1222,44 @@ test_g925_model(void)
 }
 
 static void
+test_g720_mc7_model(void)
+{
+   uint8_t blob[128];
+   size_t size = 0;
+   size = append_prop(blob, size, KBASE_GPUPROP_RAW_GPU_ID, 4, 0xc8700010);
+   size = append_prop(blob, size, KBASE_GPUPROP_RAW_CORE_FEATURES, 4, 0x50000004);
+   size = append_prop(blob, size, KBASE_GPUPROP_RAW_SHADER_PRESENT, 8, 0x150055);
+   size = append_prop(blob, size, KBASE_GPUPROP_RAW_MMU_FEATURES, 4, 0x2830);
+   size = append_prop(blob, size, KBASE_GPUPROP_RAW_GPU_FEATURES, 8, 0xf);
+
+   struct pan_kmod_dev_props props;
+   check(kbase_kmod_parse_props(blob, size, &props));
+   check(util_bitcount64(props.shader_present) == 7);
+   const struct pan_model *model =
+      pan_get_model(props.gpu_id, props.gpu_variant,
+                    util_bitcount64(props.shader_present), props.gpu_features);
+   check(model && strcmp(model->name, "Mali-G720") == 0);
+
+   reset_fake();
+   version_minor = 30;
+   struct pan_kmod_dev *dev = create_device(0);
+   check(dev);
+   struct pan_kmod_dev_props saved = dev->props;
+   dev->props = props;
+   check(kbase_kmod_supports_panvk(dev));
+
+   dev->props.shader_present = 0x150015;
+   check(!kbase_kmod_supports_panvk(dev));
+
+   dev->props = props;
+   dev->props.shader_present = 0xfff;
+   check(kbase_kmod_supports_panvk(dev));
+
+   dev->props = saved;
+   kbase_kmod_ops.dev_destroy(dev);
+}
+
+static void
 test_selection(const char *mode)
 {
    reset_fake();
@@ -1258,6 +1296,7 @@ main(int argc, char **argv)
       test_import();
       test_perf_unsupported();
       test_g925_model();
+      test_g720_mc7_model();
    }
    check(unexpected_calls == 0);
    for (unsigned i = 0; i < mapping_count; i++)

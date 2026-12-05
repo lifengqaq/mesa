@@ -860,14 +860,20 @@ bool
 kbase_kmod_supports_panvk(const struct pan_kmod_dev *dev)
 {
    const uint32_t prod_id = pan_prod_id(dev->props.gpu_id);
+   const unsigned shader_core_count =
+      util_bitcount64(dev->props.shader_present);
    const bool supported_gpu =
       prod_id == PAN_PROD_ID(13, 8, 0) ||
       prod_id == PAN_PROD_ID(12, 8, 0);
+   const bool supported_shader_core_count =
+      (prod_id == PAN_PROD_ID(12, 8, 0) &&
+       (shader_core_count == 7 || shader_core_count == 12)) ||
+      (prod_id == PAN_PROD_ID(13, 8, 0) && shader_core_count == 12);
    return kbase_kmod_is_csf(dev) &&
           dev->driver.version.major == 1 && dev->driver.version.minor >= 18 &&
           supported_gpu &&
           dev->props.gpu_variant == 4 &&
-          util_bitcount64(dev->props.shader_present) == 12 &&
+          supported_shader_core_count &&
           (dev->props.gpu_features & (1ull << 2)) &&
           MMU_FEATURES_VA_BITS(dev->props.mmu_features) == 48;
 }
