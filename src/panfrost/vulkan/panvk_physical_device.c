@@ -18,6 +18,7 @@
 #include "util/u_atomic.h"
 #include "git_sha1.h"
 
+#include "vk_acceleration_structure.h"
 #include "vk_android.h"
 #include "vk_device.h"
 #include "vk_drm_syncobj.h"
@@ -1162,8 +1163,14 @@ get_buffer_format_features(struct panvk_physical_device *physical_device,
    enum pipe_format pfmt = vk_format_to_pipe_format(format);
    const struct pan_format fmt = physical_device->formats.all[pfmt];
 
+#ifdef PANVK_HAS_RT
+   if (pan_arch(physical_device->kmod.dev->props.gpu_id) >= 10 &&
+       vk_acceleration_struct_vtx_format_supported(format))
+      features |= VK_FORMAT_FEATURE_2_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR;
+#endif
+
    if (!format_is_supported(physical_device, fmt, pfmt))
-      return 0;
+      return features;
 
    /* Reject sRGB formats (see
     * https://github.com/KhronosGroup/Vulkan-Docs/issues/2214).
@@ -1321,8 +1328,13 @@ panvk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
    VkSubpassResolvePerformanceQueryEXT *subpass_resolve_perf = vk_find_struct(
       pFormatProperties->pNext, SUBPASS_RESOLVE_PERFORMANCE_QUERY_EXT);
    if (subpass_resolve_perf) {
-      /* We always resolve in a separate command instead of in HW atm. */
-      subpass_resolve_perf->optimal = VK_FALSE;
+      /* Tile writeback folds MSAA resolve in HW for supported color formats
+       * when the multisampled attachment is not stored to DRAM. */
+      subpass_resolve_perf->optimal =
+         (pFormatProperties->formatProperties.optimalTilingFeatures &
+          VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0
+            ? VK_TRUE
+            : VK_FALSE;
    }
 }
 

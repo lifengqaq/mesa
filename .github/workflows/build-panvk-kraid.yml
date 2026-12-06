@@ -32,8 +32,7 @@ jobs:
             libllvmspirvlib-19-dev clang-19 \
             rustc cargo bindgen \
             libdrm-dev libelf-dev libexpat1-dev zlib1g-dev libzstd-dev \
-            libudev-dev libvulkan-dev \
-            libglvnd-dev \
+            libudev-dev libvulkan-dev libglvnd-dev \
             libwayland-dev wayland-protocols libwayland-egl-backend-dev \
             libx11-dev libx11-xcb-dev libxrandr-dev libxxf86vm-dev libxshmfence-dev \
             libxcb1-dev libxcb-dri2-0-dev libxcb-dri3-dev libxcb-glx0-dev \
@@ -47,7 +46,7 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Configure Meson (${{ matrix.profile }} + KRAID)
+      - name: Configure Meson (${{ matrix.profile }} + KRAID + Zink)
         run: |
           meson setup build-${{ matrix.profile }} \
             ${{ matrix.meson_args }} \
@@ -65,7 +64,7 @@ jobs:
             -Dprefix=/usr/local \
             -Dlibdir=lib/aarch64-linux-gnu
 
-      - name: Compile PanVK + Zink (${{ matrix.profile }})
+      - name: Compile PanVK + Zink + power arbiter (${{ matrix.profile }})
         run: |
           ninja -C build-${{ matrix.profile }} -j$(nproc)
 
@@ -74,18 +73,21 @@ jobs:
           meson test -C build-${{ matrix.profile }} --print-errorlogs --suite pan-kmod-host
           meson test -C build-${{ matrix.profile }} --print-errorlogs bifrost_tests valhall_tests kraid_test
 
-      - name: Verify Vulkan and Gallium artifacts (${{ matrix.profile }})
+      - name: Verify Vulkan, power arbiter, and Gallium artifacts (${{ matrix.profile }})
         run: |
           mkdir -p out
           cp build-${{ matrix.profile }}/src/panfrost/vulkan/libvulkan_panfrost.so \
              out/libvulkan_panfrost-${{ matrix.profile }}.so
+          cp build-${{ matrix.profile }}/src/panfrost/vulkan/panvk-kbase-powerd \
+             out/panvk-kbase-powerd
           find build-${{ matrix.profile }}/src/gallium/targets/dri \
             -maxdepth 1 -type f -name 'libgallium*.so' -exec cp {} out/ \;
           test -n "$(find out -maxdepth 1 -name 'libgallium*.so' -print -quit)"
           readelf -d out/libvulkan_panfrost-${{ matrix.profile }}.so | grep NEEDED
+          readelf -d out/panvk-kbase-powerd | grep NEEDED
           find out -maxdepth 1 -type f -name 'libgallium*.so' \
             -exec sh -c 'readelf -d "$1" | grep NEEDED' sh {} \;
-          sha256sum out/*.so | tee out/SHA256SUMS
+          (cd out && sha256sum *.so panvk-kbase-powerd) | tee out/SHA256SUMS
           ls -lh out/
 
       - name: Upload artifact
