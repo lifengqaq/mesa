@@ -27,7 +27,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             pkg-config build-essential ninja-build \
             bison flex python3-pip python3-mako python3-yaml python3-packaging python3-ply \
-            glslang-tools libdrm-dev libelf-dev libexpat1-dev zlib1g-dev
+            glslang-tools spirv-tools \
+            llvm-18-dev libclang-18-dev libclang-cpp18-dev libclc-18-dev libllvmspirvlib-18-dev \
+            libdrm-dev libelf-dev libexpat1-dev zlib1g-dev
           python3 -m pip install --break-system-packages 'meson>=1.5'
 
       - name: Configure and run pan-kmod-host tests
@@ -64,8 +66,40 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             pkg-config build-essential ninja-build \
             bison flex python3-pip python3-mako python3-yaml python3-packaging python3-ply \
-            glslang-tools
+            glslang-tools spirv-tools \
+            llvm-18-dev libclang-18-dev libclang-cpp18-dev libclc-18-dev libllvmspirvlib-18-dev \
+            libelf-dev libexpat1-dev zlib1g-dev
           python3 -m pip install --break-system-packages 'meson>=1.5'
+
+      - name: Build host precomp tools (mesa_clc, vtn_bindgen2, panfrost_compile)
+        run: |
+          meson setup build-tools \
+            -Dprefix="$PWD/host-tools" \
+            -Dbuildtype=release \
+            -Dplatforms= \
+            -Dgallium-drivers= \
+            -Dvulkan-drivers=panfrost \
+            -Dpanfrost-kmds=kbase \
+            -Dvideo-codecs= \
+            -Degl=disabled \
+            -Dglx=disabled \
+            -Dopengl=false \
+            -Dgles1=disabled \
+            -Dgles2=disabled \
+            -Dzstd=disabled \
+            -Dmesa-clc=enabled \
+            -Dinstall-mesa-clc=true \
+            -Dprecomp-compiler=enabled \
+            -Dinstall-precomp-compiler=true
+          ninja -C build-tools \
+            src/compiler/clc/mesa_clc \
+            src/compiler/spirv/vtn_bindgen2 \
+            src/panfrost/clc/panfrost_compile
+          mkdir -p "$PWD/host-tools/bin"
+          cp build-tools/src/compiler/clc/mesa_clc "$PWD/host-tools/bin/"
+          cp build-tools/src/compiler/spirv/vtn_bindgen2 "$PWD/host-tools/bin/"
+          cp build-tools/src/panfrost/clc/panfrost_compile "$PWD/host-tools/bin/"
+          echo "$PWD/host-tools/bin" >> "$GITHUB_PATH"
 
       - name: Locate Android NDK
         run: |
@@ -79,6 +113,7 @@ jobs:
 
       - name: Configure Meson (Android arm64 kbase-only)
         run: |
+          mkdir -p "$PWD/no-pkgconfig"
           cat > cross-android-arm64.txt <<CROSS
           [binaries]
           ar = '$NDK_BIN/llvm-ar'
@@ -87,7 +122,7 @@ jobs:
           c_ld = '$NDK_BIN/ld.lld'
           cpp_ld = '$NDK_BIN/ld.lld'
           strip = '$NDK_BIN/llvm-strip'
-          pkg-config = 'false'
+          pkg-config = ['env', 'PKG_CONFIG_LIBDIR=$PWD/no-pkgconfig', 'pkg-config']
 
           [host_machine]
           system = 'android'
@@ -109,6 +144,9 @@ jobs:
             -Dvideo-codecs= \
             -Dvulkan-drivers=panfrost \
             -Dpanfrost-kmds=kbase \
+            -Dmesa-clc=system \
+            -Dprecomp-compiler=system \
+            -Dllvm=disabled \
             -Degl=disabled \
             -Dglx=disabled \
             -Dopengl=false \
