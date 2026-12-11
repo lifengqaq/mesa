@@ -12,11 +12,13 @@
 #include "panvk_kbase_dvfs.h"
 #endif
 
+#include <inttypes.h>
 #include <hardware/gralloc.h>
 #if ANDROID_API_LEVEL >= 26
 #include <hardware/gralloc1.h>
 #endif
 #include "drm-uapi/drm_fourcc.h"
+#include "util/log.h"
 #include "util/u_gralloc/u_gralloc.h"
 #include "vndk/hardware_buffer.h"
 #include "vulkan/vk_android_native_buffer.h"
@@ -138,9 +140,20 @@ panvk_android_anb_init(struct panvk_device *dev,
 
    /* u_gralloc_fallback (used with -Dandroid-stub=true) cannot query vendor
     * IMapper4/5 metadata and leaves drmFormatModifier as INVALID; pair with
-    * CPU-readable swapchain usage below so gralloc allocates linear buffers. */
+    * CPU-read+write swapchain usage below so gralloc allocates linear buffers. */
+   uint64_t orig_mod = mod_info.drmFormatModifier;
    if (mod_info.drmFormatModifier == DRM_FORMAT_MOD_INVALID)
       mod_info.drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
+
+   const VkNativeBufferANDROID *anb =
+      vk_find_struct_const(create_info->pNext, NATIVE_BUFFER_ANDROID);
+   mesa_logi("panvk_android_anb_init: %ux%u fmt=%d anb_fmt=%d anb_stride=%d "
+             "orig_mod=0x%" PRIx64 " mod=0x%" PRIx64 " rowPitch=%" PRIu64 " numFds=%d",
+             create_info->extent.width, create_info->extent.height,
+             create_info->format, anb ? anb->format : -1, anb ? anb->stride : -1,
+             orig_mod, (uint64_t)mod_info.drmFormatModifier,
+             (uint64_t)layouts[0].rowPitch,
+             (anb && anb->handle) ? anb->handle->numFds : -1);
 
    mod_info.pNext = create_info->pNext;
    const VkExternalMemoryImageCreateInfo external_info = {
@@ -426,8 +439,12 @@ panvk_GetSwapchainGrallocUsageANDROID(VkDevice device, VkFormat format,
 {
    VkResult result = vk_common_GetSwapchainGrallocUsageANDROID(
       device, format, imageUsage, grallocUsage);
-   if (result == VK_SUCCESS && panvk_android_gralloc_needs_linear())
-      *grallocUsage |= GRALLOC_USAGE_SW_READ_RARELY;
+   if (result == VK_SUCCESS && panvk_android_gralloc_needs_linear()) {
+      /* Request both CPU_READ_OFTEN and CPU_WRITE_OFTEN so Arm/MediaTek
+       * gralloc4 unconditionally disables AFBC and allocates linear buffers. */
+      *grallocUsage |=
+         GRALLOC_USAGE_SW_READ_OFTEN | GRALLOC_USAGE_SW_WRITE_OFTEN;
+   }
    return result;
 }
 
@@ -441,10 +458,14 @@ panvk_GetSwapchainGrallocUsage2ANDROID(
       device, format, imageUsage, swapchainImageUsage, grallocConsumerUsage,
       grallocProducerUsage);
    if (result == VK_SUCCESS && panvk_android_gralloc_needs_linear()) {
+      /* Request both CPU_READ_OFTEN and CPU_WRITE_OFTEN so Arm/MediaTek
+       * gralloc4 unconditionally disables AFBC and allocates linear buffers. */
 #if ANDROID_API_LEVEL >= 26
-      *grallocConsumerUsage |= GRALLOC1_CONSUMER_USAGE_CPU_READ;
+      *grallocConsumerUsage |= AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN;
+      *grallocProducerUsage |= AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
 #else
-      *grallocConsumerUsage |= GRALLOC_USAGE_SW_READ_RARELY;
+      *grallocConsumerUsage |= GRALLOC_USAGE_SW_READ_OFTEN;
+      *grallocProducerUsage |= GRALLOC_USAGE_SW_WRITE_OFTEN;
 #endif
    }
    return result;
