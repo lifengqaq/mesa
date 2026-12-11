@@ -318,8 +318,8 @@ make_properties(uint8_t *buf, struct context *ctx)
 {
    size_t n = 0;
 #define PROP(key, value, bytes) n = append_property(buf, n, key, value, bytes)
-   PROP(KBASE_GPUPROP_RAW_GPU_ID, 0xd8300000, 4);
-   PROP(KBASE_GPUPROP_RAW_CORE_FEATURES, fail_mode && !strcmp(fail_mode, "profile") && ctx->generation > 1 ? 3 : 4, 4);
+   PROP(KBASE_GPUPROP_RAW_GPU_ID, fail_mode && !strcmp(fail_mode, "profile") && ctx->generation > 1 ? 0x90930000 : 0xd8300000, 4);
+   PROP(KBASE_GPUPROP_RAW_CORE_FEATURES, 4, 4);
    PROP(KBASE_GPUPROP_RAW_GPU_FEATURES, 1ull << 2, 8);
    PROP(KBASE_GPUPROP_RAW_SHADER_PRESENT, 0xfff, 8);
    PROP(KBASE_GPUPROP_RAW_MMU_FEATURES, 48, 4);

@@ -60,12 +60,17 @@ panvk_per_arch(get_physical_device_extensions)(
       }
       if (PAN_ARCH > 13)
          ext->KHR_fragment_shading_rate = false;
-      const uint32_t compressed =
-         pan_query_compressed_formats(&device->kmod.dev->props);
-      if (!(compressed & BITFIELD_BIT(MALI_ASTC_3D_LDR)))
-         ext->EXT_texture_compression_astc_3d = false;
-      if (!(compressed & BITFIELD_BIT(MALI_ASTC_2D_HDR)))
-         ext->EXT_texture_compression_astc_hdr = false;
+      const uint32_t *tex_feats = device->kmod.dev->props.texture_features;
+      const bool has_tex_feats =
+         (tex_feats[0] | tex_feats[1] | tex_feats[2] | tex_feats[3]) != 0;
+      if (has_tex_feats) {
+         const uint32_t compressed =
+            pan_query_compressed_formats(&device->kmod.dev->props);
+         if (!(compressed & BITFIELD_BIT(MALI_ASTC_3D_LDR)))
+            ext->EXT_texture_compression_astc_3d = false;
+         if (!(compressed & BITFIELD_BIT(MALI_ASTC_2D_HDR)))
+            ext->EXT_texture_compression_astc_hdr = false;
+      }
       if (!device->kmod.dev->props.gpu_can_query_timestamp) {
          ext->KHR_shader_clock = false;
          ext->KHR_calibrated_timestamps = false;
@@ -361,15 +366,20 @@ panvk_per_arch(get_physical_device_features)(
       panvk_kbase_physical_device_capabilities(NULL, features);
       const bool has_gralloc = vk_android_get_ugralloc() != NULL;
       features->externalFormatResolve = has_gralloc && PAN_ARCH >= 10;
-      features->textureCompressionETC2 &= has_texture_compression_etc2(device);
-      features->textureCompressionASTC_LDR &=
-         has_texture_compression_astc_ldr(device);
-      features->textureCompressionASTC_HDR &=
-         has_texture_compression_astc_hdr(device);
-      features->textureCompressionASTC_3D &=
-         has_texture_compression_astc_3d(device);
-      if (has_texture_compression_bc(device))
-         features->textureCompressionBC = true;
+      const uint32_t *tex_feats = device->kmod.dev->props.texture_features;
+      const bool has_tex_feats =
+         (tex_feats[0] | tex_feats[1] | tex_feats[2] | tex_feats[3]) != 0;
+      if (has_tex_feats) {
+         features->textureCompressionETC2 &= has_texture_compression_etc2(device);
+         features->textureCompressionASTC_LDR &=
+            has_texture_compression_astc_ldr(device);
+         features->textureCompressionASTC_HDR &=
+            has_texture_compression_astc_hdr(device);
+         features->textureCompressionASTC_3D &=
+            has_texture_compression_astc_3d(device);
+         if (has_texture_compression_bc(device))
+            features->textureCompressionBC = true;
+      }
       if (PAN_ARCH < 11) {
          features->formatRgba10x6WithoutYCbCrSampler = false;
          features->cooperativeMatrix = false;

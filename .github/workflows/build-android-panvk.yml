@@ -15,7 +15,7 @@ permissions:
 jobs:
   host-tests:
     name: Host pan-kmod unit tests
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -35,7 +35,7 @@ jobs:
       - name: Configure and run pan-kmod-host tests
         run: |
           meson setup build-host \
-            -Dbuildtype=debugoptimized \
+            -Dbuildtype=debug \
             -Dvulkan-drivers=panfrost \
             -Dgallium-drivers= \
             -Dvideo-codecs= \

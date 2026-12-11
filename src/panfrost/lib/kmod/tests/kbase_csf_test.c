@@ -421,10 +421,10 @@ test_context_caps(void)
    check(kbase_csf_context_status(ctx) == 0);
    uint32_t flush = 0xabcddcba; memcpy(user_reg_base, &flush, 4); check(kbase_csf_context_flush_id(ctx) == flush);
    finish_context(ctx, dev);
-   reset_fake(); raw_variant = 3; make_props(); dev = NULL; ctx = create_context(&dev); check(ctx);
+   reset_fake(); raw_gpu_id = 0x90930000; make_props(); dev = NULL; ctx = create_context(&dev); check(ctx);
    check(kbase_csf_context_get_csif(ctx, &csif) == -1 && errno == ENOTSUP);
    finish_context(ctx, dev);
-   reset_fake(); uapi_minor = 17; dev = NULL; ctx = create_context(&dev); check(ctx);
+   reset_fake(); uapi_minor = 5; dev = NULL; ctx = create_context(&dev); check(ctx);
    check(kbase_csf_context_get_csif(ctx, &csif) == -1 && errno == ENOTSUP);
    finish_context(ctx, dev);
    reset_fake(); poll_ready = 1; ((struct base_csf_notification *)notification)->type = BASE_CSF_NOTIFICATION_GPU_QUEUE_GROUP_ERROR;

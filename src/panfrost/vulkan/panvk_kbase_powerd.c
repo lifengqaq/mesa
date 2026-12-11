@@ -53,6 +53,7 @@
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <syslog.h>
 #include <time.h>
@@ -1209,8 +1210,8 @@ main(int argc, char **argv)
    if (getenv("PANVK_KBASE_POWERD_VERBOSE"))
       g.verbose = true;
 
-#ifdef __linux__
-   if (close_range(3, ~0u, 0) < 0)
+#if defined(__linux__) && defined(SYS_close_range)
+   if (syscall(SYS_close_range, 3u, ~0u, 0u) < 0)
 #endif
    {
       for (int fd = 3; fd < 1024; fd++)
