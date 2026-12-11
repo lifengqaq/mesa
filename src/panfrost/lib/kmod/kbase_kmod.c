@@ -5,6 +5,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,6 +25,7 @@
 #include "util/bitscan.h"
 #include "util/cache_ops.h"
 #include "util/list.h"
+#include "util/log.h"
 #include "util/os_time.h"
 #include "util/u_atomic.h"
 
@@ -945,35 +947,59 @@ kbase_kmod_bo_import(struct pan_kmod_dev *base, int fd)
    bo->dmabuf_cpu = NULL;
 
    int handle_fd = fd;
-   /* Stage 1: import through UMM and request explicit cache maintenance at
-    * map/unmap time.  The pan_kmod_bo_import() primitive has no flags
-    * argument, so the kbase backend carries this flag itself.  UNCACHED_GPU
-    * stays out of the default path; it is a stage-3 experiment.
+   /* Import through UMM and prefer explicit cache maintenance at map/unmap
+    * time.  Some vendor mali_kbase kernels reject SYNC_ON_MAP_UNMAP or
+    * COHERENT_LOCAL (or require IMPORT_SHARED) for Android gralloc dma-bufs,
+    * so fall back on EINVAL before giving up.
     */
-   const uint64_t import_flags =
-      BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
-      BASE_MEM_COHERENT_LOCAL |
-      BASE_MEM_IMPORT_SYNC_ON_MAP_UNMAP;
-   union kbase_ioctl_mem_import req = {
-      .in = {
-         .flags = import_flags,
-         .phandle = (uintptr_t)&handle_fd,
-         .type = BASE_MEM_IMPORT_TYPE_UMM,
-      },
+   static const uint64_t import_flag_candidates[] = {
+      BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR | BASE_MEM_COHERENT_LOCAL |
+         BASE_MEM_IMPORT_SYNC_ON_MAP_UNMAP,
+      BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR | BASE_MEM_COHERENT_LOCAL,
+      BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR,
+      BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR | BASE_MEM_IMPORT_SHARED,
    };
-   if (ioctl(base->fd, KBASE_IOCTL_MEM_IMPORT, &req))
+   union kbase_ioctl_mem_import req;
+   int import_ret = -1;
+   uint64_t tried_flags = 0;
+   for (size_t i = 0; i < ARRAY_SIZE(import_flag_candidates); i++) {
+      tried_flags = import_flag_candidates[i];
+      req = (union kbase_ioctl_mem_import){
+         .in = {
+            .flags = tried_flags,
+            .phandle = (uintptr_t)&handle_fd,
+            .type = BASE_MEM_IMPORT_TYPE_UMM,
+         },
+      };
+      import_ret = ioctl(base->fd, KBASE_IOCTL_MEM_IMPORT, &req);
+      if (import_ret == 0 || errno != EINVAL)
+         break;
+   }
+   if (import_ret) {
+      int err = errno;
+      mesa_loge("kbase_kmod_bo_import: KBASE_IOCTL_MEM_IMPORT failed "
+                "(fd=%d, flags=0x%" PRIx64 ", errno=%d: %s)",
+                fd, tried_flags, err, strerror(err));
+      errno = err;
       goto error;
+   }
 
    uint64_t cookie = req.out.gpu_va;
    uint64_t pages = req.out.va_pages;
+   /* Vendor gralloc/kbase kernels may mark imported display/swapchain UMM
+    * buffers with BASE_MEM_UNCACHED_GPU; allow it and propagate it to BO flags.
+    */
    bool valid = cookie && cookie <= INT64_MAX &&
                 !(cookie & (KBASE_PAGE_SIZE - 1)) &&
                 pages && pages <= SIZE_MAX / KBASE_PAGE_SIZE &&
-                !(req.out.flags & (BASE_MEM_UNCACHED_GPU | BASE_MEM_PROT_GPU_EX));
+                !(req.out.flags & BASE_MEM_PROT_GPU_EX);
    if (!valid) {
       /* The output is unverified, so we cannot tell whether the cookie belongs
        * to this call.  Only local cleanup is safe.
        */
+      mesa_loge("kbase_kmod_bo_import: invalid MEM_IMPORT output "
+                "(cookie=0x%" PRIx64 ", pages=%" PRIu64 ", out.flags=0x%" PRIx64 ")",
+                cookie, pages, (uint64_t)req.out.flags);
       errno = EINVAL;
       goto error;
    }
@@ -1001,11 +1027,20 @@ kbase_kmod_bo_import(struct pan_kmod_dev *base, int fd)
        * has to go through the dma-buf fd.
        */
       void *mapping = mmap(NULL, size, PROT_NONE, MAP_SHARED, base->fd, cookie);
-      if (mapping == MAP_FAILED)
+      if (mapping == MAP_FAILED) {
+         int err = errno;
+         mesa_loge("kbase_kmod_bo_import: mmap cookie failed "
+                   "(size=%" PRIu64 ", cookie=0x%" PRIx64 ", out.flags=0x%" PRIx64 ", errno=%d: %s)",
+                   size, cookie, (uint64_t)req.out.flags, err, strerror(err));
+         errno = err;
          goto error_free_import;
+      }
       uintptr_t start = (uintptr_t)mapping;
       if (!start || start > UINTPTR_MAX - (size - 1) ||
           (start >> 32) != ((start + size - 1) >> 32)) {
+         mesa_loge("kbase_kmod_bo_import: mmap crossed 4GiB boundary "
+                   "(start=0x%" PRIxPTR ", size=%" PRIu64 ")",
+                   start, size);
          if (munmap(mapping, size)) {
             dev->alias_cleanup_uncertain = true;
             errno = EIO;
@@ -1042,6 +1077,8 @@ kbase_kmod_bo_import(struct pan_kmod_dev *base, int fd)
                     previous + 1);
    if (!(req.out.flags & BASE_MEM_COHERENT_SYSTEM))
       bo->base.flags &= ~PAN_KMOD_BO_FLAG_IO_COHERENT;
+   if (req.out.flags & BASE_MEM_UNCACHED_GPU)
+      bo->base.flags |= PAN_KMOD_BO_FLAG_GPU_UNCACHED;
    if (bo->dmabuf_cpu) {
       bo->base.flags &= ~PAN_KMOD_BO_FLAG_NO_MMAP;
       /* Linux dma-heap (e.g. /dev/dma_heap/system) CPU mappings are Write-Back
