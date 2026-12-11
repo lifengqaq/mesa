@@ -8,6 +8,9 @@
 #include "panvk_device.h"
 #include "panvk_entrypoints.h"
 #include "panvk_image.h"
+#ifdef HAVE_PAN_KMOD_KBASE
+#include "panvk_kbase_dvfs.h"
+#endif
 
 #include <hardware/gralloc.h>
 #if ANDROID_API_LEVEL >= 26
@@ -22,6 +25,7 @@
 #include "vk_android.h"
 #include "vk_common_entrypoints.h"
 #include "vk_device_memory.h"
+#include "vk_queue.h"
 #include "vk_util.h"
 
 bool
@@ -445,3 +449,69 @@ panvk_GetSwapchainGrallocUsage2ANDROID(
    }
    return result;
 }
+
+#ifdef HAVE_PAN_KMOD_KBASE
+VKAPI_ATTR VkResult VKAPI_CALL
+panvk_QueueSignalReleaseImageANDROID(VkQueue _queue,
+                                     uint32_t waitSemaphoreCount,
+                                     const VkSemaphore *pWaitSemaphores,
+                                     VkImage image,
+                                     int *pNativeFenceFd)
+{
+   VK_FROM_HANDLE(vk_queue, queue, _queue);
+   struct vk_device *device = queue->base.device;
+   struct panvk_device *dev = to_panvk_device(device);
+
+   if (!panvk_device_uses_kbase(dev)) {
+      return vk_common_QueueSignalReleaseImageANDROID(
+         _queue, waitSemaphoreCount, pWaitSemaphores, image, pNativeFenceFd);
+   }
+
+   const char *kcpu_fence = getenv("PANVK_KBASE_ANDROID_KCPU_FENCE");
+   if (kcpu_fence && !strcmp(kcpu_fence, "1")) {
+      VkResult res = vk_common_QueueSignalReleaseImageANDROID(
+         _queue, waitSemaphoreCount, pWaitSemaphores, image, pNativeFenceFd);
+      if (res == VK_SUCCESS)
+         return VK_SUCCESS;
+   }
+
+   /* On Android mali_kbase, exporting a KCPU sync_file fence via
+    * CQS_WAIT_OPERATION can stall or fail on some vendor kernels, causing
+    * SurfaceFlinger/AImageReader to freeze waiting on the acquire fence.
+    * Consume wait semaphores via QueueSubmit2, wait for the queue to finish,
+    * and return *pNativeFenceFd = -1 (already signaled) by default. */
+   VkResult result = VK_SUCCESS;
+   if (waitSemaphoreCount > 0) {
+      STACK_ARRAY(VkSemaphoreSubmitInfo, wait_infos, waitSemaphoreCount);
+      for (uint32_t i = 0; i < waitSemaphoreCount; i++) {
+         wait_infos[i] = (VkSemaphoreSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+            .semaphore = pWaitSemaphores[i],
+            .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+         };
+      }
+      const VkSubmitInfo2 submit_info = {
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+         .waitSemaphoreInfoCount = waitSemaphoreCount,
+         .pWaitSemaphoreInfos = wait_infos,
+      };
+      result = device->dispatch_table.QueueSubmit2(_queue, 1, &submit_info,
+                                                   VK_NULL_HANDLE);
+      STACK_ARRAY_FINISH(wait_infos);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   result = device->dispatch_table.QueueWaitIdle(_queue);
+   if (result != VK_SUCCESS)
+      return result;
+
+   struct panvk_physical_device *phys_dev =
+      to_panvk_physical_device(device->physical);
+   if (phys_dev->kbase_dvfs)
+      panvk_kbase_dvfs_notify_present(phys_dev->kbase_dvfs);
+
+   *pNativeFenceFd = -1;
+   return VK_SUCCESS;
+}
+#endif
