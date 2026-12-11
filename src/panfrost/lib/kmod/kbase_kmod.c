@@ -949,15 +949,24 @@ kbase_kmod_bo_import(struct pan_kmod_dev *base, int fd)
    int handle_fd = fd;
    /* Import through UMM and prefer explicit cache maintenance at map/unmap
     * time.  Some vendor mali_kbase kernels reject SYNC_ON_MAP_UNMAP or
-    * COHERENT_LOCAL (or require IMPORT_SHARED) for Android gralloc dma-bufs,
-    * so fall back on EINVAL before giving up.
+    * COHERENT_LOCAL, or require IMPORT_SHARED / UNCACHED_GPU for Android
+    * gralloc dma-bufs — and kbase_api_mem_import() maps any NULL return from
+    * kbase_mem_import() to -ENOMEM — so retry across flag candidates on both
+    * EINVAL and ENOMEM before giving up.
     */
    static const uint64_t import_flag_candidates[] = {
       BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR | BASE_MEM_COHERENT_LOCAL |
          BASE_MEM_IMPORT_SYNC_ON_MAP_UNMAP,
+      BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR | BASE_MEM_IMPORT_SHARED |
+         BASE_MEM_COHERENT_LOCAL | BASE_MEM_IMPORT_SYNC_ON_MAP_UNMAP,
+      BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR | BASE_MEM_IMPORT_SHARED |
+         BASE_MEM_COHERENT_LOCAL,
+      BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR | BASE_MEM_IMPORT_SHARED,
       BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR | BASE_MEM_COHERENT_LOCAL,
       BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR,
-      BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR | BASE_MEM_IMPORT_SHARED,
+      BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR | BASE_MEM_IMPORT_SHARED |
+         BASE_MEM_UNCACHED_GPU,
+      BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR | BASE_MEM_UNCACHED_GPU,
    };
    union kbase_ioctl_mem_import req;
    int import_ret = -1;
@@ -972,14 +981,17 @@ kbase_kmod_bo_import(struct pan_kmod_dev *base, int fd)
          },
       };
       import_ret = ioctl(base->fd, KBASE_IOCTL_MEM_IMPORT, &req);
-      if (import_ret == 0 || errno != EINVAL)
+      if (import_ret == 0 || (errno != EINVAL && errno != ENOMEM))
          break;
    }
    if (import_ret) {
       int err = errno;
+      off_t fd_size = lseek(fd, 0, SEEK_END);
+      if (fd_size >= 0)
+         lseek(fd, 0, SEEK_SET);
       mesa_loge("kbase_kmod_bo_import: KBASE_IOCTL_MEM_IMPORT failed "
-                "(fd=%d, flags=0x%" PRIx64 ", errno=%d: %s)",
-                fd, tried_flags, err, strerror(err));
+                "(fd=%d, fd_size=%lld, last_flags=0x%" PRIx64 ", errno=%d: %s)",
+                fd, (long long)fd_size, tried_flags, err, strerror(err));
       errno = err;
       goto error;
    }

@@ -43,6 +43,7 @@
 #include "util/os_file.h"
 #include "util/u_gralloc/u_gralloc.h"
 
+#include <inttypes.h>
 #include <hardware/gralloc.h>
 #include <hardware/hardware.h>
 #include <hardware/hwvulkan.h>
@@ -216,21 +217,66 @@ vk_android_import_anb_memory(struct vk_device *device,
 {
    assert(anb && anb->handle && anb->handle->numFds > 0);
 
-   int dma_buf_fd = anb->handle->data[0];
-
    /* Query image memory requirements for size and supported memory types */
    VkMemoryRequirements mem_reqs;
    device->dispatch_table.GetImageMemoryRequirements(
       (VkDevice)device, (VkImage)image, &mem_reqs);
 
+   /* Some Android gralloc4 implementations (e.g. Arm Mali / MediaTek) place a
+    * small metadata fd (share_attr_fd) at data[0] and the pixel dma-buf fd at
+    * data[1].  When multiple fds are present, prefer the first fd whose size
+    * covers mem_reqs.size and is importable as a dma-buf.
+    */
+   int dma_buf_fd = anb->handle->data[0];
    VkMemoryFdPropertiesKHR fd_props = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
    };
-   VkResult result = device->dispatch_table.GetMemoryFdPropertiesKHR(
-      (VkDevice)device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
-      dma_buf_fd, &fd_props);
+   VkResult result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+   if (anb->handle->numFds > 1) {
+      for (int i = 0; i < anb->handle->numFds; i++) {
+         int cand = anb->handle->data[i];
+         if (cand < 0)
+            continue;
+         off_t sz = lseek(cand, 0, SEEK_END);
+         if (sz >= 0)
+            lseek(cand, 0, SEEK_SET);
+         if (sz < (off_t)mem_reqs.size)
+            continue;
+         VkMemoryFdPropertiesKHR cand_props = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
+         };
+         VkResult r = device->dispatch_table.GetMemoryFdPropertiesKHR(
+            (VkDevice)device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+            cand, &cand_props);
+         if (r == VK_SUCCESS && (mem_reqs.memoryTypeBits & cand_props.memoryTypeBits)) {
+            dma_buf_fd = cand;
+            fd_props = cand_props;
+            result = VK_SUCCESS;
+            break;
+         }
+      }
+   }
    if (result != VK_SUCCESS) {
-      mesa_loge("GetMemoryFdPropertiesKHR failed");
+      for (int i = 0; i < anb->handle->numFds; i++) {
+         int cand = anb->handle->data[i];
+         if (cand < 0)
+            continue;
+         VkMemoryFdPropertiesKHR cand_props = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
+         };
+         result = device->dispatch_table.GetMemoryFdPropertiesKHR(
+            (VkDevice)device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+            cand, &cand_props);
+         if (result == VK_SUCCESS) {
+            dma_buf_fd = cand;
+            fd_props = cand_props;
+            break;
+         }
+      }
+   }
+   if (result != VK_SUCCESS) {
+      mesa_loge("GetMemoryFdPropertiesKHR failed (numFds=%d, req_size=%" PRIu64 ")",
+                anb->handle->numFds, (uint64_t)mem_reqs.size);
       return result;
    }
 
