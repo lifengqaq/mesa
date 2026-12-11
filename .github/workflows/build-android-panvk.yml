@@ -25,9 +25,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config build-essential ninja-build meson \
-            bison flex python3-mako python3-yaml python3-packaging \
+            pkg-config build-essential ninja-build \
+            bison flex python3-pip python3-mako python3-yaml python3-packaging python3-ply \
             glslang-tools libdrm-dev libelf-dev libexpat1-dev zlib1g-dev
+          python3 -m pip install --break-system-packages 'meson>=1.5'
 
       - name: Configure and run pan-kmod-host tests
         run: |
@@ -61,9 +62,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config build-essential ninja-build meson \
-            bison flex python3-mako python3-yaml python3-packaging \
+            pkg-config build-essential ninja-build \
+            bison flex python3-pip python3-mako python3-yaml python3-packaging python3-ply \
             glslang-tools
+          python3 -m pip install --break-system-packages 'meson>=1.5'
 
       - name: Locate Android NDK
         run: |
