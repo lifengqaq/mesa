@@ -31,6 +31,7 @@
 #include "util/perf/u_trace.h"
 
 #include "util/list.h"
+#include "util/macros.h"
 #include "util/simple_mtx.h"
 #include "util/u_atomic.h"
 #include "util/u_call_once.h"
@@ -335,7 +336,11 @@ panvk_get_csif_props(const struct panvk_device *dev)
    if (panvk_device_uses_kbase(dev))
       return &dev->kbase.csif_info;
 #endif
+#ifdef HAVE_PAN_KMOD_PANTHOR
    return panthor_kmod_get_csif_props(dev->kmod.dev);
+#else
+   UNREACHABLE("panthor kmod backend not compiled");
+#endif
 }
 
 static inline uint32_t
@@ -345,7 +350,11 @@ panvk_get_flush_id(const struct panvk_device *dev)
    if (panvk_device_uses_kbase(dev))
       return kbase_csf_context_flush_id(dev->kbase.ctx);
 #endif
+#ifdef HAVE_PAN_KMOD_PANTHOR
    return panthor_kmod_get_flush_id(dev->kmod.dev);
+#else
+   UNREACHABLE("panthor kmod backend not compiled");
+#endif
 }
 
 static inline void

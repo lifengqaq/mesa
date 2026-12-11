@@ -183,6 +183,7 @@ __wrap_ioctl(int fd, unsigned long request, ...)
    }
    if (request == KBASE_IOCTL_VERSION_CHECK_JM) { errno = ENOTTY; return -1; }
    if (request == KBASE_IOCTL_SET_FLAGS) return 0;
+   if (request == KBASE_IOCTL_MEM_EXEC_INIT) return 0;
    if (request == KBASE_IOCTL_GET_GPUPROPS) {
       struct kbase_ioctl_get_gpuprops *r = arg;
       if (!r->buffer && !r->size) return props_size;
