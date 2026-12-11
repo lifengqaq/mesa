@@ -359,8 +359,12 @@ init_utrace(struct panvk_gpu_queue *queue)
     * If that ordering ever changes, this assert fires first, which is the
     * intent: utrace on kbase needs a real design, not a relaxed assert.
     */
+#ifdef HAVE_LIBDRM
    assert(sync_type && vk_sync_type_is_drm_syncobj(sync_type) &&
           (sync_type->features & VK_SYNC_FEATURE_TIMELINE));
+#else
+   UNREACHABLE("DRM syncobj utrace requires libdrm");
+#endif
 
    result = vk_sync_create(&dev->vk, sync_type, VK_SYNC_IS_TIMELINE, 0,
                            &queue->utrace.sync);
@@ -1091,6 +1095,7 @@ panvk_queue_submit_init_waits(struct panvk_queue_submit *submit,
    if (!submit->wait_queue_mask)
       return;
 
+#ifdef HAVE_LIBDRM
    for (uint32_t i = 0; i < vk_submit->wait_count; i++) {
       const struct vk_sync_wait *wait = &vk_submit->waits[i];
       const struct vk_drm_syncobj *syncobj = vk_sync_as_drm_syncobj(wait->sync);
@@ -1105,6 +1110,9 @@ panvk_queue_submit_init_waits(struct panvk_queue_submit *submit,
          .timeline_value = wait->wait_value,
       };
    }
+#else
+   UNREACHABLE("Panthor DRM submit requires libdrm");
+#endif
 
    u_foreach_bit(i, submit->wait_queue_mask) {
       submit->qsubmits[submit->qsubmit_count++] =
@@ -1292,6 +1300,7 @@ panvk_queue_submit_process_signals(struct panvk_queue_submit *submit,
       assert(!ret);
    }
 
+#ifdef HAVE_LIBDRM
    for (uint32_t i = 0; i < vk_submit->signal_count; i++) {
       const struct vk_sync_signal *signal = &vk_submit->signals[i];
       const struct vk_drm_syncobj *syncobj =
@@ -1313,6 +1322,9 @@ panvk_queue_submit_process_signals(struct panvk_queue_submit *submit,
       /* process flushed events after the syncobj is set up */
       u_trace_context_process(&dev->utrace.utctx, false);
    }
+#else
+   UNREACHABLE("Panthor DRM submit requires libdrm");
+#endif
 
    pan_kmod_sync_reset(dev->kmod.dev, &queue->syncobj_handle, 1);
 }

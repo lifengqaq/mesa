@@ -83,6 +83,7 @@ PER_ARCH_FUNCS(12);
 PER_ARCH_FUNCS(13);
 PER_ARCH_FUNCS(14);
 
+#ifdef HAVE_LIBDRM
 static VkResult
 create_kmod_dev(struct panvk_physical_device *device,
                 const struct panvk_instance *instance, drmDevicePtr drm_device)
@@ -149,6 +150,7 @@ get_drm_device_ids(struct panvk_physical_device *device,
 
    return VK_SUCCESS;
 }
+#endif /* HAVE_LIBDRM */
 
 static void
 init_shader_caches(struct panvk_physical_device *device,
@@ -339,6 +341,7 @@ get_device_sync_types(struct panvk_physical_device *device,
       return VK_SUCCESS;
    }
 #endif
+#ifdef HAVE_LIBDRM
    const unsigned arch = pan_arch(device->kmod.dev->props.gpu_id);
    uint32_t sync_type_count = 0;
 
@@ -370,6 +373,9 @@ get_device_sync_types(struct panvk_physical_device *device,
    device->sync_types[sync_type_count] = NULL;
 
    return VK_SUCCESS;
+#else
+   return panvk_error(instance, VK_ERROR_INCOMPATIBLE_DRIVER);
+#endif
 }
 
 float
@@ -405,7 +411,7 @@ panvk_physical_device_finish(struct panvk_physical_device *device)
 static VkResult
 physical_device_init(struct panvk_physical_device *device,
                      struct panvk_instance *instance,
-                     drmDevicePtr drm_device)
+                     struct _drmDevice *drm_device)
 {
    VkResult result;
 
@@ -429,9 +435,19 @@ physical_device_init(struct panvk_physical_device *device,
    switch (arch) {
    case 6:
    case 7:
+      if (!os_get_option("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER")) {
+         result = panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
+                               "WARNING: panvk is not well-tested on v%d, "
+                               "pass PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1 "
+                               "if you know what you're doing.", arch);
+         goto fail;
+      }
+      break;
+
    case 11:
    case 14:
-      if (!os_get_option("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER")) {
+      if (!panvk_physical_device_uses_kbase(device) &&
+          !os_get_option("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER")) {
          result = panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
                                "WARNING: panvk is not well-tested on v%d, "
                                "pass PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1 "
@@ -451,11 +467,13 @@ physical_device_init(struct panvk_physical_device *device,
       goto fail;
    }
 
+#ifdef HAVE_LIBDRM
    if (drm_device) {
       result = get_drm_device_ids(device, instance, drm_device);
       if (result != VK_SUCCESS)
          goto fail;
    }
+#endif
 
    device->formats.all = pan_format_table(arch);
    device->formats.blendable = pan_blendable_format_table(arch);
@@ -556,6 +574,7 @@ fail:
    return result;
 }
 
+#ifdef HAVE_LIBDRM
 VkResult
 panvk_physical_device_init(struct panvk_physical_device *device,
                            struct panvk_instance *instance,
@@ -564,6 +583,7 @@ panvk_physical_device_init(struct panvk_physical_device *device,
    VkResult result = create_kmod_dev(device, instance, drm_device);
    return result == VK_SUCCESS ? physical_device_init(device, instance, drm_device) : result;
 }
+#endif
 
 #ifdef HAVE_PAN_KMOD_KBASE
 VkResult

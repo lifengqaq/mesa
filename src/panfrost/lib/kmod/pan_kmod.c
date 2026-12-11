@@ -4,7 +4,9 @@
  */
 
 #include <string.h>
+#ifdef HAVE_LIBDRM
 #include <xf86drm.h>
+#endif
 
 #include "util/cache_ops.h"
 #include "util/u_memory.h"
@@ -65,8 +67,14 @@ DEBUG_GET_ONCE_OPTION(enabled_backends, "PAN_KMOD_RESTRICT_TO_BACKENDS", "all");
 static inline bool
 pan_kmod_backend_is_enabled(const char *enabled_backends, const char *backend)
 {
-   if (!strcmp(enabled_backends, "all"))
+   if (!strcmp(enabled_backends, "all")) {
+#if defined(HAVE_PAN_KMOD_KBASE) && !defined(HAVE_PAN_KMOD_PANFROST) &&        \
+   !defined(HAVE_PAN_KMOD_PANTHOR) && !defined(HAVE_PANFROST_VDRM)
+      return true;
+#else
       return strcmp(backend, "kbase") != 0;
+#endif
+   }
 
    return comma_separated_list_contains(enabled_backends, backend);
 }

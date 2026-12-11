@@ -6,13 +6,21 @@
 #include "panvk_android.h"
 
 #include "panvk_device.h"
+#include "panvk_entrypoints.h"
 #include "panvk_image.h"
 
+#include <hardware/gralloc.h>
+#if ANDROID_API_LEVEL >= 26
+#include <hardware/gralloc1.h>
+#endif
+#include "drm-uapi/drm_fourcc.h"
+#include "util/u_gralloc/u_gralloc.h"
 #include "vndk/hardware_buffer.h"
 #include "vulkan/vk_android_native_buffer.h"
 
 #include "vk_alloc.h"
 #include "vk_android.h"
+#include "vk_common_entrypoints.h"
 #include "vk_device_memory.h"
 #include "vk_util.h"
 
@@ -124,6 +132,12 @@ panvk_android_anb_init(struct panvk_device *dev,
    if (result != VK_SUCCESS)
       return result;
 
+   /* u_gralloc_fallback (used with -Dandroid-stub=true) cannot query vendor
+    * IMapper4/5 metadata and leaves drmFormatModifier as INVALID; pair with
+    * CPU-readable swapchain usage below so gralloc allocates linear buffers. */
+   if (mod_info.drmFormatModifier == DRM_FORMAT_MOD_INVALID)
+      mod_info.drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
+
    mod_info.pNext = create_info->pNext;
    const VkExternalMemoryImageCreateInfo external_info = {
       .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
@@ -233,6 +247,8 @@ panvk_android_ahb_image_init(struct AHardwareBuffer *ahb,
       vk_android_get_ahb_layout(ahb, &mod_info, layouts, PANVK_MAX_PLANES);
    if (result != VK_SUCCESS)
       return result;
+   if (mod_info.drmFormatModifier == DRM_FORMAT_MOD_INVALID)
+      mod_info.drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
    __vk_append_struct(img->vk.android_deferred_create_info, &mod_info);
 
    VkExternalMemoryImageCreateInfo external_info = {
@@ -390,4 +406,42 @@ panvk_android_allocate_ahb_memory(VkDevice device,
    mem->ahardware_buffer = ahb;
 
    return VK_SUCCESS;
+}
+
+static bool
+panvk_android_gralloc_needs_linear(void)
+{
+   struct u_gralloc *gralloc = vk_android_get_ugralloc();
+   return gralloc && u_gralloc_get_type(gralloc) == U_GRALLOC_TYPE_FALLBACK;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+panvk_GetSwapchainGrallocUsageANDROID(VkDevice device, VkFormat format,
+                                      VkImageUsageFlags imageUsage,
+                                      int *grallocUsage)
+{
+   VkResult result = vk_common_GetSwapchainGrallocUsageANDROID(
+      device, format, imageUsage, grallocUsage);
+   if (result == VK_SUCCESS && panvk_android_gralloc_needs_linear())
+      *grallocUsage |= GRALLOC_USAGE_SW_READ_RARELY;
+   return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+panvk_GetSwapchainGrallocUsage2ANDROID(
+   VkDevice device, VkFormat format, VkImageUsageFlags imageUsage,
+   VkSwapchainImageUsageFlagsANDROID swapchainImageUsage,
+   uint64_t *grallocConsumerUsage, uint64_t *grallocProducerUsage)
+{
+   VkResult result = vk_common_GetSwapchainGrallocUsage2ANDROID(
+      device, format, imageUsage, swapchainImageUsage, grallocConsumerUsage,
+      grallocProducerUsage);
+   if (result == VK_SUCCESS && panvk_android_gralloc_needs_linear()) {
+#if ANDROID_API_LEVEL >= 26
+      *grallocConsumerUsage |= GRALLOC1_CONSUMER_USAGE_CPU_READ;
+#else
+      *grallocConsumerUsage |= GRALLOC_USAGE_SW_READ_RARELY;
+#endif
+   }
+   return result;
 }

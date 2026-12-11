@@ -1195,22 +1195,32 @@ test_g925_model(void)
    struct pan_kmod_dev_props saved = dev->props;
    dev->props = props;
    check(kbase_kmod_supports_panvk(dev));
-   dev->props.gpu_variant = 3;
-   check(!kbase_kmod_supports_panvk(dev));
-   dev->props = props;
-   dev->props.shader_present = 0x1ff;
-   check(!kbase_kmod_supports_panvk(dev));
-   dev->props = props;
+   /* Mali-G720 MC7 (Dimensity 8400): arch 12, 7 cores, no HW RTU bit. */
+   dev->props.gpu_id = 0xc8000000;
+   dev->props.shader_present = 0x7f;
    dev->props.gpu_features = 0;
-   check(!kbase_kmod_supports_panvk(dev));
-   dev->props = props;
-   dev->props.mmu_features = 40;
-   check(!kbase_kmod_supports_panvk(dev));
-   dev->props = props;
+   check(kbase_kmod_supports_panvk(dev));
+   /* Mali-G715 (arch 11) and Mali-G610 (arch 10) with older CSF UAPI 1.6+. */
+   dev->props.gpu_id = 0xb8020000;
+   dev->props.gpu_variant = 4;
    dev->driver.version.minor = 17;
+   check(kbase_kmod_supports_panvk(dev));
+   dev->props.gpu_id = 0xa8070000;
+   dev->props.gpu_variant = 0;
+   dev->props.mmu_features = 40;
+   dev->driver.version.minor = 6;
+   check(kbase_kmod_supports_panvk(dev));
+   /* Reject unsupported UAPI, zero cores, unsupported VA bits, and arch < 10. */
+   dev->driver.version.minor = 5;
    check(!kbase_kmod_supports_panvk(dev));
    dev->driver.version.minor = 21;
-   check(kbase_kmod_supports_panvk(dev));
+   dev->props = props;
+   dev->props.shader_present = 0;
+   check(!kbase_kmod_supports_panvk(dev));
+   dev->props = props;
+   dev->props.mmu_features = 32;
+   check(!kbase_kmod_supports_panvk(dev));
+   dev->props = props;
    dev->driver.version.minor = 30;
    dev->props = saved;
    check(!kbase_kmod_supports_panvk(dev));

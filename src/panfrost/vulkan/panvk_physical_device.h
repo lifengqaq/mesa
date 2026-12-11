@@ -109,9 +109,11 @@ panvk_physical_device_uses_kbase(const struct panvk_physical_device *device)
 float panvk_get_gpu_system_timestamp_period(
    const struct panvk_physical_device *device);
 
+#ifdef HAVE_LIBDRM
 VkResult panvk_physical_device_init(struct panvk_physical_device *device,
                                     struct panvk_instance *instance,
                                     drmDevicePtr drm_device);
+#endif
 
 VkResult panvk_physical_device_init_kbase(struct panvk_physical_device *device,
                                           struct panvk_instance *instance,

@@ -249,6 +249,7 @@ endif
 
 if with_platform_android
   libpanvk_files += files('panvk_android.c')
+  panvk_deps += [dep_android, idep_u_gralloc]
 endif
 
 libvulkan_panfrost = shared_library(

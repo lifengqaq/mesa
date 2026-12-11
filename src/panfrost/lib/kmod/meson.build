@@ -8,10 +8,10 @@ libpankmod_lib_code = [
   'pan_kmod.c',
 ]
 
-if panfrost_kmds.contains('panfrost') or with_panfrost_vdrm or with_gallium_panfrost
+if panfrost_kmds.contains('panfrost') or with_panfrost_vdrm or (with_gallium_panfrost and dep_libdrm.found())
   libpankmod_lib_code += 'panfrost_kmod.c'
 endif
-if panfrost_kmds.contains('panthor') or with_gallium_panfrost or with_panfrost_vk
+if panfrost_kmds.contains('panthor') or (with_gallium_panfrost and dep_libdrm.found())
   libpankmod_lib_code += 'panthor_kmod.c'
 endif
 if panfrost_kmds.contains('kbase')

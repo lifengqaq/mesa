@@ -240,6 +240,7 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
    uint32_t semaphores[nr_semaphores];
 
    semaphores[0] = queue->sync;
+#ifdef HAVE_LIBDRM
    for (unsigned i = 0; i < submit->wait_count; i++) {
       assert(vk_sync_type_is_drm_syncobj(submit->waits[i].sync->type));
       struct vk_drm_syncobj *syncobj =
@@ -247,6 +248,9 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
 
       semaphores[i + 1] = syncobj->syncobj;
    }
+#else
+   UNREACHABLE("JM DRM submit requires libdrm");
+#endif
 
    for (uint32_t j = 0; j < submit->command_buffer_count; ++j) {
       struct panvk_cmd_buffer *cmdbuf =
@@ -314,6 +318,7 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
    }
 
    /* Transfer the out fence to signal semaphores */
+#ifdef HAVE_LIBDRM
    for (unsigned i = 0; i < submit->signal_count; i++) {
       assert(vk_sync_type_is_drm_syncobj(submit->signals[i].sync->type));
       struct vk_drm_syncobj *syncobj =
@@ -321,6 +326,9 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
 
       panvk_queue_transfer_sync(queue, syncobj->syncobj);
    }
+#else
+   UNREACHABLE("JM DRM submit requires libdrm");
+#endif
 
    return VK_SUCCESS;
 }

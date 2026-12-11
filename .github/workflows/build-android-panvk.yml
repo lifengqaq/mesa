@@ -1,0 +1,173 @@
+name: Build Android PanVK kbase (arm64)
+
+on:
+  push:
+    branches: [feat/android-panvk-kbase-generic]
+  workflow_dispatch:
+
+concurrency:
+  group: android-panvk-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  host-tests:
+    name: Host pan-kmod unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config build-essential ninja-build meson \
+            bison flex python3-mako python3-yaml python3-packaging \
+            glslang-tools libdrm-dev libelf-dev libexpat1-dev zlib1g-dev
+
+      - name: Configure and run pan-kmod-host tests
+        run: |
+          meson setup build-host \
+            -Dbuildtype=debugoptimized \
+            -Dvulkan-drivers=panfrost \
+            -Dgallium-drivers= \
+            -Dvideo-codecs= \
+            -Dplatforms= \
+            -Dpanfrost-kmds=kbase,panthor \
+            -Degl=disabled \
+            -Dglx=disabled \
+            -Dopengl=false \
+            -Dgles1=disabled \
+            -Dgles2=disabled \
+            -Dzstd=disabled \
+            -Dbuild-tests=true
+          meson test -C build-host --suite pan-kmod-host --print-errorlogs
+
+  android-arm64:
+    name: Android arm64 PanVK kbase + powerd
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      NDK_VERSION: 29.0.14206865
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config build-essential ninja-build meson \
+            bison flex python3-mako python3-yaml python3-packaging \
+            glslang-tools
+
+      - name: Locate Android NDK
+        run: |
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          if [ ! -d "$NDK" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" >/dev/null
+          fi
+          test -d "$NDK"
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+          echo "NDK_BIN=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_ENV"
+
+      - name: Configure Meson (Android arm64 kbase-only)
+        run: |
+          cat > cross-android-arm64.txt <<CROSS
+          [binaries]
+          ar = '$NDK_BIN/llvm-ar'
+          c = ['$NDK_BIN/aarch64-linux-android33-clang']
+          cpp = ['$NDK_BIN/aarch64-linux-android33-clang++', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '--start-no-unused-arguments', '-static-libstdc++', '--end-no-unused-arguments']
+          c_ld = '$NDK_BIN/ld.lld'
+          cpp_ld = '$NDK_BIN/ld.lld'
+          strip = '$NDK_BIN/llvm-strip'
+          pkg-config = 'false'
+
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'armv8'
+          endian = 'little'
+          CROSS
+
+          meson setup build-android \
+            --cross-file cross-android-arm64.txt \
+            -Dbuildtype=release \
+            -Db_ndebug=true \
+            -Dplatforms=android \
+            -Dplatform-sdk-version=33 \
+            -Dandroid-stub=true \
+            -Dandroid-libbacktrace=disabled \
+            -Dandroid-strict=false \
+            -Dgallium-drivers= \
+            -Dvideo-codecs= \
+            -Dvulkan-drivers=panfrost \
+            -Dpanfrost-kmds=kbase \
+            -Degl=disabled \
+            -Dglx=disabled \
+            -Dopengl=false \
+            -Dgles1=disabled \
+            -Dgles2=disabled \
+            -Dzstd=disabled
+
+      - name: Build libvulkan_panfrost.so and panvk-kbase-powerd
+        run: |
+          ninja -C build-android \
+            src/panfrost/vulkan/libvulkan_panfrost.so \
+            src/panfrost/vulkan/panvk-kbase-powerd
+
+      - name: Package and verify ELF symbols
+        run: |
+          mkdir -p out
+          "$NDK_BIN/llvm-strip" -o out/libvulkan_panfrost.so build-android/src/panfrost/vulkan/libvulkan_panfrost.so
+          "$NDK_BIN/llvm-strip" -o out/panvk-kbase-powerd build-android/src/panfrost/vulkan/panvk-kbase-powerd
+          cp out/panvk-kbase-powerd out/libpanvk_powerd.so
+
+          echo "=== Dynamic dependencies of libvulkan_panfrost.so ==="
+          "$NDK_BIN/llvm-readelf" -d out/libvulkan_panfrost.so | grep -E 'NEEDED|SONAME'
+          if "$NDK_BIN/llvm-readelf" -d out/libvulkan_panfrost.so | grep -q 'libdrm'; then
+            echo "::error::libvulkan_panfrost.so unexpectedly links against libdrm"
+            exit 1
+          fi
+          echo "=== Verify Android Vulkan HAL symbol (HMI) ==="
+          "$NDK_BIN/llvm-nm" -D out/libvulkan_panfrost.so | grep -E ' HMI$| vk_icdGetInstanceProcAddr$'
+
+          echo "=== Dynamic dependencies of panvk-kbase-powerd ==="
+          "$NDK_BIN/llvm-readelf" -h -d out/panvk-kbase-powerd | grep -E 'NEEDED|Type:'
+
+          {
+            echo "== Mesa $(cat VERSION) (PanVK kbase Android arm64, libvulkan_panfrost.so + panvk-kbase-powerd)"
+            echo "Source: https://github.com/${GITHUB_REPOSITORY} (${GITHUB_REF_NAME} @ ${GITHUB_SHA})"
+            echo
+            cat docs/license.rst
+          } > out/PANVK_NOTICES.txt
+
+          (cd out && sha256sum libvulkan_panfrost.so libpanvk_powerd.so panvk-kbase-powerd PANVK_NOTICES.txt > SHA256SUMS.txt)
+          cat out/SHA256SUMS.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: panvk-kbase-android-arm64
+          path: out/
+          if-no-files-found: error
+
+      - name: Publish rolling release (android-panvk-latest)
+        if: github.ref == 'refs/heads/feat/android-panvk-kbase-generic'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          TAG="android-panvk-latest"
+          NOTES="Automated Android arm64 build of PanVK mali_kbase (generic Valhall CSF / 5th-Gen Mali, Mali-G720 MC7 prioritized) + panvk-kbase-powerd from \`${GITHUB_REF_NAME}\` @ \`${GITHUB_SHA}\`."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --target "$GITHUB_SHA" --notes "$NOTES"
+            gh release upload "$TAG" out/libvulkan_panfrost.so out/libpanvk_powerd.so out/panvk-kbase-powerd out/PANVK_NOTICES.txt out/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" out/libvulkan_panfrost.so out/libpanvk_powerd.so out/panvk-kbase-powerd out/PANVK_NOTICES.txt out/SHA256SUMS.txt \
+              --target "$GITHUB_SHA" --title "Android PanVK kbase (latest)" --notes "$NOTES" --prerelease
+          fi

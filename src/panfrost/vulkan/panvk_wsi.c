@@ -225,6 +225,7 @@ panvk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
 static bool
 panvk_can_present_on_device(VkPhysicalDevice pdevice, int fd)
 {
+#ifdef HAVE_LIBDRM
    drmDevicePtr device;
    if (drmGetDevice2(fd, 0, &device) != 0)
       return false;
@@ -235,6 +236,9 @@ panvk_can_present_on_device(VkPhysicalDevice pdevice, int fd)
    drmFreeDevice(&device);
 
    return match;
+#else
+   return false;
+#endif
 }
 
 VkResult

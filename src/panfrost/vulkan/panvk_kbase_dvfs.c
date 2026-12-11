@@ -602,6 +602,16 @@ kbase_powerd_ensure(struct panvk_kbase_dvfs_state *state)
    if (state->sock >= 0)
       return true;
 
+#ifdef __ANDROID__
+   /* Inside an unprivileged Android app process, only connect to an already
+    * running root panvk-kbase-powerd arbiter; never fork/exec a daemon that
+    * cannot write sysfs. */
+   if (geteuid() != 0) {
+      __atomic_store_n(&state->arbiter_enabled, false, __ATOMIC_RELEASE);
+      return false;
+   }
+#endif
+
    if (state->respawns >= KBASE_POWER_MAX_RESPAWNS) {
       /* Fail safe: never fall back to unsupervised sysfs writes. */
       __atomic_store_n(&state->arbiter_enabled, false, __ATOMIC_RELEASE);
@@ -774,6 +784,8 @@ kbase_resolve_active_lock_path(struct panvk_kbase_dvfs_state *state)
    if (!dir || !dir[0]) {
       if (access(KBASE_MTK_ANLAND_LOCK_DIR, W_OK | X_OK) == 0)
          dir = KBASE_MTK_ANLAND_LOCK_DIR;
+      else if (getenv("TMPDIR") && getenv("TMPDIR")[0])
+         dir = getenv("TMPDIR");
       else
          dir = "/tmp";
    }
@@ -1001,8 +1013,8 @@ panvk_kbase_dvfs_create(const char *device_path, uint32_t prod_id)
       (mtk_opt && !strcmp(mtk_opt, "1")) ||
       (prof_opt && (!strcmp(prof_opt, "auto") || !strcmp(prof_opt, "balanced") ||
                     !strcmp(prof_opt, "max")));
-   const bool supported_gpu =
-      prod_id == PAN_PROD_ID(12, 8, 0) || prod_id == PAN_PROD_ID(13, 8, 0);
+   const unsigned arch = PAN_PROD_ID_ARCH_MAJOR(prod_id);
+   const bool supported_gpu = arch >= 10 && arch <= 14;
    if (!forced && !supported_gpu)
       return NULL;
 
@@ -1010,8 +1022,20 @@ panvk_kbase_dvfs_create(const char *device_path, uint32_t prod_id)
    if (!forced && kbase_is_launcher_ui_process())
       return NULL;
 
-   if (access("/proc/ged", F_OK) != 0 &&
-       access("/sys/kernel/ged/hal/custom_boost_gpu_freq", F_OK) != 0)
+   /* On Android, SELinux may hide /proc/ged from app processes even when a
+    * root panvk-kbase-powerd arbiter is live on its abstract socket. Probe
+    * the socket as a fallback before giving up. */
+   bool has_mtk_power =
+      access("/proc/ged", F_OK) == 0 ||
+      access("/sys/kernel/ged/hal/custom_boost_gpu_freq", F_OK) == 0;
+   if (!has_mtk_power) {
+      int probe_sock = kbase_powerd_connect();
+      if (probe_sock >= 0) {
+         close(probe_sock);
+         has_mtk_power = true;
+      }
+   }
+   if (!forced && !has_mtk_power)
       return NULL;
 
    struct panvk_kbase_dvfs_state *state = calloc(1, sizeof(*state));

@@ -74,6 +74,7 @@ pan_kmod_vdrm_virtio_gpu_connect(int fd, uint32_t context_type)
 }
 #endif /* HAVE_PANFROST_VDRM */
 
+#ifdef HAVE_LIBDRM
 static inline bool
 pan_kmod_drm_drv_match(int fd, char *drv_name, struct pan_kmod_driver *drv_info)
 {
@@ -96,6 +97,7 @@ pan_kmod_drm_drv_match(int fd, char *drv_name, struct pan_kmod_driver *drv_info)
    drmFreeVersion(version);
    return ret;
 }
+#endif /* HAVE_LIBDRM */
 
 static inline int
 pan_kmod_dev_init(struct pan_kmod_dev *dev, int fd, uint32_t flags,

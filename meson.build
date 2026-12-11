@@ -345,6 +345,18 @@ if freedreno_kmds.length() != 0 and freedreno_kmds != [ 'msm' ] and with_freedre
   endif
 endif
 
+if panfrost_kmds == [ 'kbase' ] and with_panfrost_vk
+  if with_gallium_drm
+      warning('PanVK kbase is forced to link with libdrm when built alongside Gallium DRM drivers which platforms such as Android may not have available at runtime.')
+  elif _vulkan_drivers != [ 'panfrost' ]
+      warning('PanVK kbase is forced to link with libdrm when built alongside other Vulkan drivers which platforms such as Android may not have available at runtime.')
+  else
+    # If DRM support isn't needed (e.g. Android kbase-only build), drop libdrm
+    # so the resulting Vulkan ICD has no runtime libdrm dependency.
+    system_has_kms_drm = false
+  endif
+endif
+
 # This has to be below the freedreno_kmds check since that can change system_has_kms_drm
 with_gallium_kmsro = with_gallium_drm or (system_has_kms_drm and with_gallium_zink)
 

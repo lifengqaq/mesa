@@ -92,7 +92,11 @@ const struct pan_model pan_model_list[] = {
                                               MODEL_RATES_X(2, 4, 8,  32,  32, 8)),
    VALHALL_MODEL(PAN_PROD_ID(9, 2, 4), 0, "G68",    "G78", MODEL_ANISO(ALL),  MODEL_TB_SIZES(16384,  8192),
                                               MODEL_RATES_X(2, 4, 8,  32,  32, 8)),
+   VALHALL_MODEL(PAN_PROD_ID(10, 8, 2), 0, "G710",   "G710", MODEL_ANISO(ALL),  MODEL_TB_SIZES(32768, 16384),
+                                              MODEL_RATES_X(4, 8, 16,  64,  64, 16)),
    VALHALL_MODEL(PAN_PROD_ID(10, 8, 7), 0, "G610",   "G710", MODEL_ANISO(ALL),  MODEL_TB_SIZES(32768, 16384),
+                                              MODEL_RATES_X(4, 8, 16,  64,  64, 16)),
+   VALHALL_MODEL(PAN_PROD_ID(10, 10, 4), 0, "G510",  "G710", MODEL_ANISO(ALL),  MODEL_TB_SIZES(32768, 16384),
                                               MODEL_RATES_X(4, 8, 16,  64,  64, 16)),
    /* var/cvt/sfu rates might not be correct (we haven't found any detailed documentation) */
    VALHALL_MODEL(PAN_PROD_ID(10, 12, 4), 0, "G310v1",   "G710", MODEL_ANISO(ALL),  MODEL_TB_SIZES(16384,  8192),
@@ -122,6 +126,8 @@ const struct pan_model pan_model_list[] = {
                                               .required_gpu_features = GPU_FEAT_RAY_INTERSECTION),
    FIFTHGEN_MODEL(PAN_PROD_ID(12, 8, 0), 4, "G720",  "G720", MODEL_ANISO(ALL),  MODEL_TB_SIZES(65536, 32768),
                                               MODEL_RATES_X(4, 8, 32,  64, 128, 16)),
+   FIFTHGEN_MODEL(PAN_PROD_ID(12, 8, 1), 4, "G620",  "G720", MODEL_ANISO(ALL),  MODEL_TB_SIZES(65536, 32768),
+                                              MODEL_RATES_X(4, 8, 32,  64, 128, 16)),
 
    /** G925 is a G725 with ray tracing and sufficiently many cores. Keep this before G725 to prefer it when both match. */
    FIFTHGEN_MODEL(PAN_PROD_ID(13, 8, 0), 4, "G925-Immortalis", "G725", MODEL_ANISO(ALL),  MODEL_TB_SIZES(65536, 65536),
@@ -129,6 +135,8 @@ const struct pan_model pan_model_list[] = {
                                               .min_core_count = 10,
                                               .required_gpu_features = GPU_FEAT_RAY_INTERSECTION),
    FIFTHGEN_MODEL(PAN_PROD_ID(13, 8, 0), 4, "G725",  "G725", MODEL_ANISO(ALL),  MODEL_TB_SIZES(65536, 65536),
+                                              MODEL_RATES_X(4, 8, 32, 128, 128, 16)),
+   FIFTHGEN_MODEL(PAN_PROD_ID(13, 8, 1), 4, "G625",  "G725", MODEL_ANISO(ALL),  MODEL_TB_SIZES(65536, 65536),
                                               MODEL_RATES_X(4, 8, 32, 128, 128, 16)),
 
    FIFTHGEN_MODEL(PAN_PROD_ID(14, 8, 0), 4, "G1-Ultra",  "G1", MODEL_ANISO(ALL),  MODEL_TB_SIZES(65536, 65536),
@@ -175,6 +183,26 @@ pan_get_model(uint64_t gpu_id, uint32_t gpu_variant,
           (pan_model_list[i].required_gpu_features & gpu_features) ==
           pan_model_list[i].required_gpu_features)
          return &pan_model_list[i];
+   }
+
+   /* For CSF/5th-Gen Mali GPUs (arch 10..14), fall back gracefully if a vendor
+    * SoC reports an unlisted core_features variant or product SKU within the
+    * same architecture generation (e.g. lower-core G720/G620/G715/G710 SKUs). */
+   unsigned arch = pan_arch(gpu_id);
+   if (arch >= 10 && arch <= 14) {
+      for (unsigned i = 0; i < ARRAY_SIZE(pan_model_list); ++i) {
+         if (pan_model_list[i].gpu_prod_id == gpu_prod_id &&
+             pan_model_list[i].min_core_count <= core_count &&
+             (pan_model_list[i].required_gpu_features & gpu_features) ==
+             pan_model_list[i].required_gpu_features)
+            return &pan_model_list[i];
+      }
+      for (unsigned i = 0; i < ARRAY_SIZE(pan_model_list); ++i) {
+         if (PAN_PROD_ID_ARCH_MAJOR(pan_model_list[i].gpu_prod_id) == arch &&
+             pan_model_list[i].min_core_count == 0 &&
+             pan_model_list[i].required_gpu_features == 0)
+            return &pan_model_list[i];
+      }
    }
 
    return NULL;

@@ -19,10 +19,14 @@
 
 #pragma once
 
+#include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
+#ifdef HAVE_LIBDRM
 #include <xf86drm.h>
+#endif
 
 #include "drm-uapi/drm.h"
 
@@ -625,11 +629,29 @@ struct pan_kmod_dev {
    void *user_priv;
 };
 
+#ifdef HAVE_LIBDRM
 #define pan_kmod_ioctl(fd, op, arg)                                          \
    ({                                                                        \
       PAN_TRACE_SCOPE(PAN_TRACE_LIB_KMOD, "pan_kmod_ioctl op=" #op);         \
       drmIoctl(fd, op, arg);                                                 \
    })
+#else
+static inline int
+pan_kmod_raw_ioctl(int fd, unsigned long op, void *arg)
+{
+   int ret;
+   do {
+      ret = ioctl(fd, op, arg);
+   } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+   return ret;
+}
+
+#define pan_kmod_ioctl(fd, op, arg)                                          \
+   ({                                                                        \
+      PAN_TRACE_SCOPE(PAN_TRACE_LIB_KMOD, "pan_kmod_ioctl op=" #op);         \
+      pan_kmod_raw_ioctl(fd, op, arg);                                       \
+   })
+#endif
 
 struct pan_kmod_dev *
 pan_kmod_dev_create(int fd, uint32_t flags,

@@ -802,8 +802,9 @@ kbase_compute_init_with_priority(struct panvk_gpu_queue *queue,
       single_group = kbase_csf_group_create(dev->kbase.ctx,
                                             PANVK_SUBQUEUE_COUNT, priority,
                                             oom_handler, dvs_buf);
-      if (!single_group && dvs_buf && errno == ENOTSUP) {
-         /* Graceful fallback if an older kbase UAPI (< 1.18) lacks dvs_buf. */
+      if (!single_group && dvs_buf && (errno == ENOTSUP || errno == EINVAL)) {
+         /* Graceful fallback if an older kbase UAPI (< 1.18) or non-DVS kernel
+          * rejects dvs_buf. */
          if (queue->kbase.dvs_bo) {
             panvk_priv_bo_unref(queue->kbase.dvs_bo);
             queue->kbase.dvs_bo = NULL;

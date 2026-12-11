@@ -615,7 +615,9 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
    device->vk.shader_ops = &panvk_per_arch(device_shader_ops);
    device->vk.check_status = panvk_device_check_status;
    device->vk.get_timestamp = panvk_device_get_timestamp;
+#ifdef HAVE_LIBDRM
    device->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
+#endif
 #ifdef HAVE_PAN_KMOD_KBASE
    if (physical_device->kmod.dev->ops == &kbase_kmod_ops)
       device->vk.copy_sync_payloads = NULL;
@@ -668,7 +670,9 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
          result = panvk_error(device, VK_ERROR_INITIALIZATION_FAILED);
          goto err_destroy_kdev;
       }
-      device->kbase.tiler_heap_ops = panvk_kbase_tiler_heap_ops_enabled();
+      device->kbase.tiler_heap_ops =
+         panvk_kbase_tiler_heap_ops_enabled() &&
+         pan_kmod_driver_version_at_least(&device->kmod.dev->driver, 1, 18);
       device->kbase.tiler_heap_ops_no_frag =
          panvk_kbase_tiler_heap_ops_no_frag_enabled();
       device->kbase.tiler_heap_ops_no_vt_end =

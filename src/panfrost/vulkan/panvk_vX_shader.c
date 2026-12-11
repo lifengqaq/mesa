@@ -9,6 +9,10 @@
  * SPDX-License-Identifier: MIT
  */
 
+#if defined(__clang__)
+#pragma clang diagnostic ignored "-Wgnu-alignof-expression"
+#endif
+
 #include "genxml/gen_macros.h"
 
 #include "panvk_cmd_buffer.h"

@@ -1202,17 +1202,16 @@ kbase_kmod_dev_dma_heap_is_uncached(const struct pan_kmod_dev *dev)
 bool
 kbase_kmod_supports_panvk(const struct pan_kmod_dev *dev)
 {
-   const uint32_t prod_id = pan_prod_id(dev->props.gpu_id);
-   const bool supported_gpu =
-      prod_id == PAN_PROD_ID(13, 8, 0) ||
-      prod_id == PAN_PROD_ID(12, 8, 0);
+   /* Accept Valhall CSF (arch 10..11) and 5th-Gen Mali (arch 12..14) GPUs
+    * regardless of core count (e.g. Mali-G720 MC7 on Dimensity 8400),
+    * core variant, or hardware ray-tracing unit presence. */
+   const unsigned arch = pan_arch(dev->props.gpu_id);
+   const unsigned va_bits = MMU_FEATURES_VA_BITS(dev->props.mmu_features);
    return kbase_kmod_is_csf(dev) &&
-          dev->driver.version.major == 1 && dev->driver.version.minor >= 18 &&
-          supported_gpu &&
-          dev->props.gpu_variant == 4 &&
-          util_bitcount64(dev->props.shader_present) == 12 &&
-          (dev->props.gpu_features & (1ull << 2)) &&
-          MMU_FEATURES_VA_BITS(dev->props.mmu_features) == 48;
+          dev->driver.version.major == 1 && dev->driver.version.minor >= 6 &&
+          arch >= 10 && arch <= 14 &&
+          dev->props.shader_present != 0 &&
+          va_bits >= 33 && va_bits <= 48;
 }
 
 struct pan_kmod_dev *

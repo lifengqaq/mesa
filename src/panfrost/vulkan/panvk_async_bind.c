@@ -52,6 +52,7 @@ panvk_async_bind_sync_ops_init(
    sync_ops->signals = sync_ops->all + vk_submit->wait_count;
    sync_ops->signal_count = signal_count;
 
+#ifdef HAVE_LIBDRM
    for (uint32_t i = 0; i < vk_submit->wait_count; i++) {
       const struct vk_sync_wait *wait = &vk_submit->waits[i];
       const struct vk_drm_syncobj *syncobj = vk_sync_as_drm_syncobj(wait->sync);
@@ -78,6 +79,9 @@ panvk_async_bind_sync_ops_init(
    if (extra_signal)
       sync_ops->signals[signal_idx++] = *extra_signal;
    assert(signal_idx == signal_count);
+#else
+   UNREACHABLE("Async VM bind requires DRM syncobj support");
+#endif
 }
 
 static void

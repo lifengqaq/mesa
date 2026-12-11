@@ -46,6 +46,31 @@ panvk_per_arch(get_physical_device_extensions)(
 #ifdef HAVE_PAN_KMOD_KBASE
    if (panvk_physical_device_uses_kbase(device)) {
       panvk_kbase_physical_device_capabilities(ext, NULL);
+      /* Gate arch-, hardware-, and platform-dependent capabilities accurately
+       * across Valhall CSF (v10..v11) and 5th-Gen Mali (v12..v14). */
+      const bool has_gralloc = vk_android_get_ugralloc() != NULL;
+      ext->ANDROID_external_format_resolve = has_gralloc && PAN_ARCH >= 10;
+      ext->ANDROID_external_memory_android_hardware_buffer = has_gralloc;
+      ext->ANDROID_native_buffer = has_gralloc;
+      if (PAN_ARCH < 11) {
+         ext->KHR_cooperative_matrix = false;
+         ext->KHR_fragment_shading_rate = false;
+         ext->EXT_conservative_rasterization = false;
+         ext->EXT_rgba10x6_formats = false;
+      }
+      if (PAN_ARCH > 13)
+         ext->KHR_fragment_shading_rate = false;
+      const uint32_t compressed =
+         pan_query_compressed_formats(&device->kmod.dev->props);
+      if (!(compressed & BITFIELD_BIT(MALI_ASTC_3D_LDR)))
+         ext->EXT_texture_compression_astc_3d = false;
+      if (!(compressed & BITFIELD_BIT(MALI_ASTC_2D_HDR)))
+         ext->EXT_texture_compression_astc_hdr = false;
+      if (!device->kmod.dev->props.gpu_can_query_timestamp) {
+         ext->KHR_shader_clock = false;
+         ext->KHR_calibrated_timestamps = false;
+         ext->EXT_calibrated_timestamps = false;
+      }
       return;
    }
 #endif
@@ -334,6 +359,33 @@ panvk_per_arch(get_physical_device_features)(
 #ifdef HAVE_PAN_KMOD_KBASE
    if (panvk_physical_device_uses_kbase(device)) {
       panvk_kbase_physical_device_capabilities(NULL, features);
+      const bool has_gralloc = vk_android_get_ugralloc() != NULL;
+      features->externalFormatResolve = has_gralloc && PAN_ARCH >= 10;
+      features->textureCompressionETC2 &= has_texture_compression_etc2(device);
+      features->textureCompressionASTC_LDR &=
+         has_texture_compression_astc_ldr(device);
+      features->textureCompressionASTC_HDR &=
+         has_texture_compression_astc_hdr(device);
+      features->textureCompressionASTC_3D &=
+         has_texture_compression_astc_3d(device);
+      if (has_texture_compression_bc(device))
+         features->textureCompressionBC = true;
+      if (PAN_ARCH < 11) {
+         features->formatRgba10x6WithoutYCbCrSampler = false;
+         features->cooperativeMatrix = false;
+         features->cooperativeMatrixRobustBufferAccess = false;
+         features->pipelineFragmentShadingRate = false;
+         features->attachmentFragmentShadingRate = false;
+         features->extendedDynamicState3ConservativeRasterizationMode = false;
+      }
+      if (PAN_ARCH > 13) {
+         features->pipelineFragmentShadingRate = false;
+         features->attachmentFragmentShadingRate = false;
+      }
+      if (!device->kmod.dev->props.gpu_can_query_timestamp) {
+         features->shaderSubgroupClock = false;
+         features->shaderDeviceClock = false;
+      }
       if ((PAN_ARCH >= 13 &&
            instance->drirc.misc.enable_vertex_pipeline_stores_atomics) ||
           instance->drirc.misc.force_enable_shader_atomics)

@@ -248,6 +248,7 @@ static const struct vk_instance_extension_table panvk_kbase_instance_extensions 
 };
 #endif
 
+#ifdef HAVE_LIBDRM
 static VkResult
 panvk_physical_device_try_create(struct vk_instance *vk_instance,
                                  struct _drmDevice *drm_device,
@@ -271,6 +272,7 @@ panvk_physical_device_try_create(struct vk_instance *vk_instance,
    *out = &device->vk;
    return VK_SUCCESS;
 }
+#endif
 
 #ifdef HAVE_PAN_KMOD_KBASE
 static VkResult
@@ -366,9 +368,17 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
       &dispatch_table, &wsi_instance_entrypoints, false);
    const struct vk_instance_extension_table *extensions = &panvk_instance_extensions;
 #ifdef HAVE_PAN_KMOD_KBASE
+   const char *kbase_path = os_get_option("PANVK_KBASE_DEVICE");
+   const char *kbase_restriction = os_get_option("PAN_KMOD_RESTRICT_TO_BACKENDS");
+#if defined(VK_USE_PLATFORM_ANDROID_KHR) || !defined(HAVE_LIBDRM)
+   if (!kbase_path) {
+      kbase_path = "/dev/mali0";
+      if (!kbase_restriction)
+         kbase_restriction = "kbase";
+   }
+#endif
    instance->kbase.selection = panvk_kbase_select_device(
-      os_get_option("PANVK_KBASE_DEVICE"),
-      os_get_option("PAN_KMOD_RESTRICT_TO_BACKENDS"), instance->kbase.path);
+      kbase_path, kbase_restriction, instance->kbase.path);
    if (instance->kbase.selection == PANVK_KBASE_SELECTION_INVALID) {
       vk_free(pAllocator, instance);
       return VK_ERROR_INITIALIZATION_FAILED;
@@ -391,8 +401,10 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
       .priv = &instance->vk.alloc,
    };
 
+#ifdef HAVE_LIBDRM
    instance->vk.physical_devices.try_create_for_drm =
       panvk_physical_device_try_create;
+#endif
 #ifdef HAVE_PAN_KMOD_KBASE
    if (instance->kbase.selection == PANVK_KBASE_SELECTION_EXPLICIT) {
       instance->vk.physical_devices.try_create_for_drm = NULL;
