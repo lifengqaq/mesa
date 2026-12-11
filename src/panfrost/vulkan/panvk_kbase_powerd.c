@@ -170,6 +170,8 @@ static struct {
 
    int guardian_fd;
    bool verbose;
+   bool has_allow_uid;
+   uid_t allow_uid;
 } g = { .guardian_fd = -1 };
 
 static volatile sig_atomic_t g_stop;
@@ -1174,8 +1176,22 @@ accept_client(int lfd)
 
    struct ucred cred;
    socklen_t clen = sizeof(cred);
-   if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) < 0 ||
-       (cred.uid != geteuid() && cred.uid != 0)) {
+   if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) < 0) {
+      close(cfd);
+      return false;
+   }
+   bool uid_ok = (cred.uid == geteuid() || cred.uid == 0);
+   if (g.has_allow_uid && cred.uid == g.allow_uid)
+      uid_ok = true;
+#ifdef __ANDROID__
+   /* When started manually as root on Android without --allow-uid, permit
+    * standard Android app UIDs (>= 10000) and adb shell (2000) to submit
+    * telemetry votes to the root arbiter. */
+   if (!g.has_allow_uid && geteuid() == 0 &&
+       (cred.uid == 2000u || cred.uid >= 10000u))
+      uid_ok = true;
+#endif
+   if (!uid_ok) {
       close(cfd);
       return false;
    }
@@ -1206,6 +1222,17 @@ main(int argc, char **argv)
          foreground = true;
       else if (!strcmp(argv[i], "--verbose"))
          g.verbose = true;
+      else if (!strcmp(argv[i], "--allow-uid") && i + 1 < argc) {
+         const char *val = argv[++i];
+         char *end = NULL;
+         errno = 0;
+         unsigned long uid = strtoul(val, &end, 10);
+         if (isdigit((unsigned char)val[0]) && !errno && end && *end == '\0' &&
+             uid <= UINT32_MAX) {
+            g.allow_uid = (uid_t)uid;
+            g.has_allow_uid = true;
+         }
+      }
    }
    if (getenv("PANVK_KBASE_POWERD_VERBOSE"))
       g.verbose = true;
