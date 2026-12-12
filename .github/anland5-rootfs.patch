@@ -1,0 +1,177 @@
+diff --git a/build_rootfs-native.sh b/build_rootfs-native.sh
+index c109e4b..8766bb7 100755
+--- a/build_rootfs-native.sh
++++ b/build_rootfs-native.sh
+@@ -239,6 +239,8 @@ docker buildx build \
+
+ echo "正在写入推荐配置并压缩构建产物..."
++gpu_enabled="${ENABLE_mesa:-false}"
++[[ "$ENABLE_panvk_kbase" == true ]] && gpu_enabled=true
+ package_rootfs_with_config "$TEMP_TAR" "$FINAL_NAME" "$DESKTOP" "$DISPLAY_BACKEND" \
+-  "${PulseAudio:-none}" "${ENABLE_docker:-false}" "${ENABLE_mesa:-false}" "${ENABLE_zh_tz:-false}"
++  "${PulseAudio:-none}" "${ENABLE_docker:-false}" "$gpu_enabled" "${ENABLE_zh_tz:-false}"
+
+ echo "========================================================="
+diff --git a/scripts/configure-chrome.sh b/scripts/configure-chrome.sh
+index a5b8b49..04b9649 100755
+--- a/scripts/configure-chrome.sh
++++ b/scripts/configure-chrome.sh
+@@ -383,8 +383,10 @@ log "Installed $destination/libgbm.so.1; system GBM and global loader configurat
+
+ # 隔离测试可提供无副作用的安装器；正常镜像构建始终使用上面的实现。
+-if [[ -n "$rootfs" && -n "${DMD_CHROME_GBM_INSTALLER:-}" ]]; then
+-    "$DMD_CHROME_GBM_INSTALLER"
+-else
+-    install_chrome_gbm
++if [[ "${ENABLE_panvk_ARG:-false}" != true ]]; then
++    if [[ -n "$rootfs" && -n "${DMD_CHROME_GBM_INSTALLER:-}" ]]; then
++        "$DMD_CHROME_GBM_INSTALLER"
++    else
++        install_chrome_gbm
++    fi
+ fi
+
+@@ -405,7 +407,11 @@ if [[ "${ENABLE_srf_ARG:-false}" == true ]]; then
+ fi
+ printf 'input_method=%q\n' "$input_method" >> "$temporary_wrapper"
++printf 'panvk=%q\n' "${ENABLE_panvk_ARG:-false}" >> "$temporary_wrapper"
+ cat >> "$temporary_wrapper" <<'CHROME_LAUNCHER'
+
+ enabled_keys=(AcceleratedVideoDecoder AcceleratedVideoDecodeLinuxGL AcceleratedVideoEncoder)
++if [[ $panvk == true ]]; then
++    enabled_keys=()
++fi
+ enabled_values=("${enabled_keys[@]}")
+ disabled_keys=()
+@@ -507,15 +513,11 @@ if [[ -n "$input_method" ]]; then
+     fi
+ fi
+-if ! supplied --render-node-override; then
+-    defaults+=(--render-node-override=/dev/dri/renderD128)
+-fi
+-if ! supplied --ignore-gpu-blocklist; then
+-    defaults+=(--ignore-gpu-blocklist)
+-fi
+-if [[ ${DMD_VULKAN:-on} != off ]] && ! supplied --use-angle && ! supplied --use-gl; then
+-    defaults+=(--use-angle=vulkan)
+-fi
+-if ! supplied --gmb-readback-from-texture-disabled-for-debugging; then
+-    defaults+=(--gmb-readback-from-texture-disabled-for-debugging)
++if [[ $panvk != true ]]; then
++    supplied --render-node-override || defaults+=(--render-node-override=/dev/dri/renderD128)
++    supplied --ignore-gpu-blocklist || defaults+=(--ignore-gpu-blocklist)
++    if [[ ${DMD_VULKAN:-on} != off ]] && ! supplied --use-angle && ! supplied --use-gl; then
++        defaults+=(--use-angle=vulkan)
++    fi
++    supplied --gmb-readback-from-texture-disabled-for-debugging || defaults+=(--gmb-readback-from-texture-disabled-for-debugging)
+ fi
+
+@@ -542,7 +544,11 @@ done
+ [[ -z $disabled_list ]] || defaults+=("--disable-features=$disabled_list")
+
+-export MESA_LOADER_DRIVER_OVERRIDE=msm
++if [[ $panvk == true ]]; then
++    export MESA_LOADER_DRIVER_OVERRIDE=zink
++else
++    export MESA_LOADER_DRIVER_OVERRIDE=msm
++fi
+ compat=${DMD_GBM_COMPAT_DIR-/usr/local/lib/droidspaces-gbm}
+-if [[ $compat == /* && $compat != *:* && -r "$compat/libgbm.so.1" ]]; then
++if [[ $panvk != true && $compat == /* && $compat != *:* && -r "$compat/libgbm.so.1" ]]; then
+     library_path=$compat
+     if [[ ${LD_LIBRARY_PATH+x} ]]; then
+diff --git a/scripts/desktops/niri.sh b/scripts/desktops/niri.sh
+index cca0cf1..aa71790 100755
+--- a/scripts/desktops/niri.sh
++++ b/scripts/desktops/niri.sh
+@@ -18,12 +18,33 @@ configure_environment() {
+         ANLAND_PRESENT_BACKEND=legacy
+         ANLAND_SOCKET=/run/display.sock
+-        ANLAND_DRM_DEVICE=/dev/dri/renderD128
+-        ANLAND_SKIP_IMPLICIT_SYNC_WAIT=1
+-        XWAYLAND_GBM_DEVICE=/dev/dri/renderD128
+-        MESA_LOADER_DRIVER_OVERRIDE=kgsl
+-        GALLIUM_DRIVER=kgsl
+-        FD_FORCE_KGSL=1
+         MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=1
+     )
++    if [[ "${ENABLE_panvk_ARG:-false}" != true ]]; then
++        assignments+=(
++            ANLAND_DRM_DEVICE=/dev/dri/renderD128
++            ANLAND_SKIP_IMPLICIT_SYNC_WAIT=1
++            XWAYLAND_GBM_DEVICE=/dev/dri/renderD128
++            MESA_LOADER_DRIVER_OVERRIDE=kgsl
++            GALLIUM_DRIVER=kgsl
++            FD_FORCE_KGSL=1
++        )
++    else
++        install -d "${ROOTFS_DIR:-}/etc/profile.d"
++        cat > "${ROOTFS_DIR:-}/etc/profile.d/niri-anland.sh" <<'EOF'
++if [ -n "${SSH_CONNECTION:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
++    export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
++    while IFS= read -r niri_var; do
++        case "$niri_var" in
++            DISPLAY=*) [ -n "${DISPLAY:-}" ] || export "$niri_var" ;;
++            WAYLAND_DISPLAY=*) [ ! -S "$XDG_RUNTIME_DIR/${niri_var#*=}" ] || export "$niri_var" ;;
++            NIRI_SOCKET=*) [ ! -S "${niri_var#*=}" ] || export "$niri_var" ;;
++        esac
++    done <<NIRI_ENV
++$(systemctl --user show-environment 2>/dev/null | grep -E '^(WAYLAND_DISPLAY|DISPLAY|NIRI_SOCKET)=')
++NIRI_ENV
++    unset niri_var
++fi
++EOF
++    fi
+
+     [[ "$backend" == anland-wayland ]] || {
+@@ -58,4 +79,9 @@ install_minimal_deb() {
+         mesa-utils vulkan-tools wayland-utils xdg-user-dirs \
+         fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji
++    if [[ "${ENABLE_panvk_ARG:-false}" == true ]]; then
++        apt-get install -y --no-install-recommends \
++            dbus-user-session dbus-x11 qt6-wayland qtwayland5 \
++            vkmark glmark2-wayland glmark2-es2-wayland
++    fi
+ }
+
+diff --git a/scripts/install-panvk-kbase.sh b/scripts/install-panvk-kbase.sh
+index 7bab824..e88f796 100644
+--- a/scripts/install-panvk-kbase.sh
++++ b/scripts/install-panvk-kbase.sh
+@@ -67,5 +67,5 @@ awk '
+     /^# BEGIN DROIDSPACES PANVK KBASE$/ { skip = 1; next }
+     /^# END DROIDSPACES PANVK KBASE$/ { skip = 0; next }
+-    /^(VK_DRIVER_FILES|VK_ICD_FILENAMES|PANVK_KBASE_DEVICE|PAN_KMOD_RESTRICT_TO_BACKENDS|PANVK_KBASE_WSI_NATIVE|DISABLE_VK_SPOOF|MESA_LOADER_DRIVER_OVERRIDE|GALLIUM_DRIVER|FD_FORCE_KGSL)=/ { next }
++    /^(VK_DRIVER_FILES|VK_ICD_FILENAMES|PANVK_KBASE_DEVICE|PAN_KMOD_RESTRICT_TO_BACKENDS|PANVK_KBASE_WSI_NATIVE|PAN_USE_KRAID|DISABLE_VK_SPOOF|MESA_LOADER_DRIVER_OVERRIDE|GALLIUM_DRIVER|FD_FORCE_KGSL)=/ { next }
+     !skip { print }
+ ' "$environment_file" > "$temporary_file"
+@@ -78,4 +78,5 @@ awk '
+         'PAN_KMOD_RESTRICT_TO_BACKENDS=kbase' \
+         'PANVK_KBASE_WSI_NATIVE=1' \
++        'PAN_USE_KRAID=all' \
+         'DISABLE_VK_SPOOF=1' \
+         'MESA_LOADER_DRIVER_OVERRIDE=zink' \
+@@ -90,5 +91,5 @@ cat > "$ROOT_DIR/etc/apt/preferences.d/droidspaces-panvk-mesa" <<'EOF'
+ # PanVK and Zink must stay paired with the Mesa libraries built in this RootFS.
+ # Remove this file to return to distribution Mesa packages.
+-Package: libegl-mesa0 libglx-mesa0 libgl1-mesa-dri mesa-libgallium mesa-vulkan-drivers
++Package: libegl-mesa0 libglx-mesa0 libgl1-mesa-dri libgbm1 mesa-libgallium mesa-vulkan-drivers
+ Pin: version *
+ Pin-Priority: -1
+@@ -101,4 +102,5 @@ export PANVK_KBASE_DEVICE=/dev/mali0
+ export PAN_KMOD_RESTRICT_TO_BACKENDS=kbase
+ export PANVK_KBASE_WSI_NATIVE=1
++export PAN_USE_KRAID=\${PAN_USE_KRAID:-all}
+ export DISABLE_VK_SPOOF=1
+ export MESA_LOADER_DRIVER_OVERRIDE=zink
+diff --git a/scripts/start-desktop-session.sh b/scripts/start-desktop-session.sh
+index c93fed0..d2c0e27 100755
+--- a/scripts/start-desktop-session.sh
++++ b/scripts/start-desktop-session.sh
+@@ -17,5 +17,5 @@ case "${DESKTOP:-}:${DISPLAY_BACKEND:-}" in
+     # systemd 用户管理器不可用时它只告警继续，所以不需要用户级单元先起来。
+     anland-next:anland-wayland) command_line='exec /usr/bin/anland-session' ;;
+-    niri:anland-wayland) command_line='exec /usr/bin/niri-anland' ;;
++    niri:anland-wayland) command_line='exec /usr/bin/niri-anland --session' ;;
+     hyprland:anland-wayland) command_line='exec /usr/bin/hyprland-anland' ;;
+     mango:anland-wayland) command_line='exec /usr/bin/mango-anland' ;;

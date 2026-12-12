@@ -85,6 +85,8 @@ static const struct {
    {"PANVK_CSF_FAU_PUSH_UBO", PANVK_PERF_CSF_FAU_PUSH_UBO},
    {"PANVK_KBASE_SUBMIT_BATCH", PANVK_PERF_KBASE_SUBMIT_BATCH},
    {"PANVK_KBASE_DVS", PANVK_PERF_KBASE_DVS},
+   {"PANVK_FS_LAZY_VARIANTS", PANVK_PERF_FS_LAZY_VARIANTS},
+   {"PANVK_COMPRESSED_U_TILED", PANVK_PERF_COMPRESSED_U_TILED},
 };
 
 void
@@ -131,7 +133,7 @@ panvk_EnumerateInstanceVersion(uint32_t *pApiVersion)
 #ifdef HAVE_PAN_KMOD_KBASE
    if (os_get_option("PANVK_KBASE_DEVICE")) {
       const char *experiment = getenv("PANVK_KBASE_EXPERIMENT");
-      const bool rollback_1_0 = strstr(experiment ? experiment : "", "apiVersion1.0") != NULL;
+      bool rollback_1_0 = false;
       bool rollback_1_1 = false;
       bool rollback_1_2 = false;
       bool rollback_1_3 = false;
@@ -143,7 +145,7 @@ panvk_EnumerateInstanceVersion(uint32_t *pApiVersion)
          const size_t len = end ? (size_t)(end - p) : strlen(p);
          if (len == strlen("apiVersion1.0") &&
              !strncmp(p, "apiVersion1.0", len))
-            break;
+            rollback_1_0 = true;
          if (len == strlen("apiVersion1.1") &&
              !strncmp(p, "apiVersion1.1", len))
             rollback_1_1 = true;

@@ -20,6 +20,7 @@
 #include "panvk_macros.h"
 #include "panvk_mempool.h"
 
+#include "util/simple_mtx.h"
 #include "vk_pipeline_layout.h"
 
 #include "vk_shader.h"
@@ -602,12 +603,19 @@ enum panvk_fs_variant {
    PANVK_FS_VARIANTS,
 };
 
+#if PAN_ARCH >= 10
+struct panvk_fs_lazy_state;
+#endif
+
 struct panvk_shader {
    struct vk_shader vk;
 
    struct panvk_shader_desc_info desc_info;
 
 #if PAN_ARCH >= 10
+   simple_mtx_t lazy_lock;
+   uint32_t compiled_variant_mask;
+   struct panvk_fs_lazy_state *fs_lazy;
    struct {
       uint8_t buffers_written;
       uint8_t stream_buffers[PANVK_MAX_XFB_STREAMS];
@@ -834,9 +842,11 @@ panvk_shader_tes_hw_variant(const struct panvk_shader *shader)
    if (!shader || shader->vk.stage != MESA_SHADER_TESS_EVAL)
       return NULL;
 
-   const struct panvk_shader_variant *var =
-      &shader->variants[PANVK_TES_VARIANT_HW];
-   return var->bin_size ? var : NULL;
+   /* Always compiled as the primary TES variant (like panvk_shader_hw_variant);
+    * an empty TES followed by GS or rasterizer discard legitimately has
+    * bin_size == 0 and must not drop the draw call.
+    */
+   return &shader->variants[PANVK_TES_VARIANT_HW];
 }
 
 static inline const struct panvk_shader_variant *
@@ -849,6 +859,12 @@ panvk_shader_tes_cs_variant(const struct panvk_shader *shader)
       &shader->variants[PANVK_TES_VARIANT_CS];
    return var->bin_size ? var : NULL;
 }
+
+const struct panvk_shader_variant *
+panvk_per_arch(shader_get_fs_variant_lazy)(struct panvk_device *dev,
+                                           struct panvk_shader *shader,
+                                           enum panvk_fs_variant vidx,
+                                           VkResult *err_out);
 
 static inline const struct panvk_shader_variant *
 panvk_shader_depth_bounds_variant(const struct panvk_shader *shader)

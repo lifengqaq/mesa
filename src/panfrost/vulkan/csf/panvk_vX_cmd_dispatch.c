@@ -24,6 +24,7 @@
 #include "panvk_instr.h"
 #include "panvk_macros.h"
 #include "panvk_meta.h"
+#include "panvk_perf_knobs.h"
 #include "panvk_physical_device.h"
 #include "panvk_tracepoints.h"
 
@@ -101,19 +102,40 @@ void panvk_per_arch(cmd_signal_barrier)(
    }
 }
 
-static VkResult
-prepare_driver_set(struct panvk_cmd_buffer *cmdbuf)
+static bool
+compute_sets_dirty(const struct panvk_cmd_buffer *cmdbuf,
+                   uint32_t used_set_mask)
 {
-   if (!compute_state_dirty(cmdbuf, CS) &&
-       !compute_state_dirty(cmdbuf, DESC_STATE))
-      return VK_SUCCESS;
+   if (!compute_state_dirty(cmdbuf, DESC_STATE))
+      return false;
 
+   if (!PANVK_PERF(CSF_DESC_DIRTY) ||
+       !cmdbuf->state.compute.csf_dirty_sets_valid)
+      return true;
+
+   return (cmdbuf->state.compute.csf_dirty_sets & used_set_mask) != 0;
+}
+
+static VkResult
+prepare_driver_set(struct panvk_cmd_buffer *cmdbuf, bool *updated)
+{
    const struct panvk_shader_desc_info *cs_desc_info =
       &cmdbuf->state.compute.shader->desc_info;
-   const struct panvk_descriptor_state *desc_state =
-      &cmdbuf->state.compute.desc_state;
    struct panvk_shader_desc_state *cs_desc_state =
       &cmdbuf->state.compute.cs.desc;
+
+   bool dirty =
+      !cs_desc_state->driver_set.dev_addr ||
+      compute_state_dirty(cmdbuf, CS) ||
+      (cs_desc_info->dyn_bufs.count &&
+       compute_sets_dirty(cmdbuf, cs_desc_info->used_set_mask));
+   if (!dirty) {
+      *updated = false;
+      return VK_SUCCESS;
+   }
+
+   const struct panvk_descriptor_state *desc_state =
+      &cmdbuf->state.compute.desc_state;
    uint32_t desc_count = cs_desc_info->dyn_bufs.count + 1;
    struct pan_ptr driver_set = panvk_cmd_alloc_dev_mem(
       cmdbuf, desc, desc_count * PANVK_DESCRIPTOR_SIZE, PANVK_DESCRIPTOR_SIZE);
@@ -132,7 +154,9 @@ prepare_driver_set(struct panvk_cmd_buffer *cmdbuf)
 
    cs_desc_state->driver_set.dev_addr = driver_set.gpu;
    cs_desc_state->driver_set.size = desc_count * PANVK_DESCRIPTOR_SIZE;
-   compute_state_set_dirty(cmdbuf, DESC_STATE);
+   if (!PANVK_PERF(CSF_DESC_DIRTY))
+      compute_state_set_dirty(cmdbuf, DESC_STATE);
+   *updated = true;
    return VK_SUCCESS;
 }
 
@@ -144,46 +168,109 @@ panvk_per_arch(cmd_dispatch_prepare_tls)(
    struct panvk_physical_device *phys_dev =
       to_panvk_physical_device(cmdbuf->vk.base.device->physical);
 
-   struct pan_ptr tsd = panvk_cmd_alloc_desc(cmdbuf, LOCAL_STORAGE);
-   if (!tsd.gpu)
-      return tsd.gpu;
+   cmdbuf->state.tls.info.tls.size =
+      MAX2(cs->info.tls_size, cmdbuf->state.tls.info.tls.size);
+
+   /* Fast path: when no WLS is needed, share the command buffer's single
+    * LOCAL_STORAGE descriptor directly (avoiding per-dispatch descriptor
+    * allocation and CS TLS pointer copy instructions). */
+   if (!cs->info.wls_size) {
+      if (!cmdbuf->state.tls.desc.gpu) {
+         cmdbuf->state.tls.desc = panvk_cmd_alloc_desc(cmdbuf, LOCAL_STORAGE);
+         if (!cmdbuf->state.tls.desc.gpu)
+            return 0;
+      }
+      return cmdbuf->state.tls.desc.gpu;
+   }
+
+   if (cs->info.tls_size && !cmdbuf->state.tls.desc.gpu) {
+      cmdbuf->state.tls.desc = panvk_cmd_alloc_desc(cmdbuf, LOCAL_STORAGE);
+      if (!cmdbuf->state.tls.desc.gpu)
+         return 0;
+   }
 
    struct pan_tls_info tlsinfo = {
       .tls.size = cs->info.tls_size,
       .wls.size = cs->info.wls_size,
    };
 
-   if (tlsinfo.wls.size) {
-      unsigned core_id_range =
-         pan_query_core_id_range(&phys_dev->kmod.dev->props);
+   unsigned core_id_range =
+      pan_query_core_id_range(&phys_dev->kmod.dev->props);
 
-      tlsinfo.wls.instances = pan_calc_wls_instances(
-         &cs->cs.local_size, &phys_dev->kmod.dev->props, indirect ? NULL : dim);
+   tlsinfo.wls.instances = pan_calc_wls_instances(
+      &cs->cs.local_size, &phys_dev->kmod.dev->props, indirect ? NULL : dim);
 
-      unsigned wls_total_size = pan_calc_total_wls_size(
-         tlsinfo.wls.size, tlsinfo.wls.instances, core_id_range);
+   unsigned wls_total_size = pan_calc_total_wls_size(
+      tlsinfo.wls.size, tlsinfo.wls.instances, core_id_range);
 
-      /* TODO: Reuse WLS allocation for all dispatch commands in the command
-       * buffer, similar to what we do for TLS in draw. As WLS size (and
-       * instance count) might differ significantly between dispatch commands,
-       * rather than track a single maximum size, we might want to consider
-       * multiple allocations for different size buckets. */
+   /* Reuse a previously allocated WLS buffer only if all dispatches from its
+    * epoch have been drained by a full compute scoreboard wait barrier. */
+   struct panvk_wls_cache_entry *best = NULL;
+   struct panvk_wls_cache_entry *evict = NULL;
+   uint32_t epoch = cmdbuf->state.compute.wls_cache.epoch;
+   for (uint8_t i = 0; i < cmdbuf->state.compute.wls_cache.count; i++) {
+      struct panvk_wls_cache_entry *e =
+         &cmdbuf->state.compute.wls_cache.entries[i];
+      if (e->last_used_epoch > epoch)
+         continue;
+      if (!evict || e->size < evict->size)
+         evict = e;
+      if (e->size < wls_total_size)
+         continue;
+      if (!best || e->size < best->size ||
+          (e->size == best->size && !cs->info.tls_size && e->tsd_gpu &&
+           e->wls_size == tlsinfo.wls.size &&
+           e->wls_instances == tlsinfo.wls.instances)) {
+         best = e;
+      }
+   }
+
+   if (best) {
+      best->last_used_epoch = epoch + 1;
+      if (!cs->info.tls_size && best->tsd_gpu &&
+          best->wls_size == tlsinfo.wls.size &&
+          best->wls_instances == tlsinfo.wls.instances) {
+         return best->tsd_gpu;
+      }
+      tlsinfo.wls.ptr = best->gpu;
+   } else {
       tlsinfo.wls.ptr =
          panvk_cmd_alloc_dev_mem(cmdbuf, tls, wls_total_size, 4096).gpu;
       if (!tlsinfo.wls.ptr)
          return 0;
    }
 
-   cmdbuf->state.tls.info.tls.size =
-      MAX2(cs->info.tls_size, cmdbuf->state.tls.info.tls.size);
-
-   if (!cmdbuf->state.tls.desc.gpu) {
-      cmdbuf->state.tls.desc = panvk_cmd_alloc_desc(cmdbuf, LOCAL_STORAGE);
-      if (!cmdbuf->state.tls.desc.gpu)
-         return 0;
-   }
+   struct pan_ptr tsd = panvk_cmd_alloc_desc(cmdbuf, LOCAL_STORAGE);
+   if (!tsd.gpu)
+      return 0;
 
    GENX(pan_emit_tls)(&tlsinfo, tsd.cpu);
+
+   if (best) {
+      if (!cs->info.tls_size) {
+         best->tsd_gpu = tsd.gpu;
+         best->wls_size = tlsinfo.wls.size;
+         best->wls_instances = tlsinfo.wls.instances;
+      }
+   } else {
+      struct panvk_wls_cache_entry *slot = NULL;
+      if (cmdbuf->state.compute.wls_cache.count < PANVK_WLS_CACHE_MAX) {
+         slot = &cmdbuf->state.compute.wls_cache
+                    .entries[cmdbuf->state.compute.wls_cache.count++];
+      } else if (evict) {
+         slot = evict;
+      }
+      if (slot) {
+         *slot = (struct panvk_wls_cache_entry){
+            .gpu = tlsinfo.wls.ptr,
+            .tsd_gpu = cs->info.tls_size ? 0 : tsd.gpu,
+            .size = wls_total_size,
+            .wls_size = tlsinfo.wls.size,
+            .wls_instances = tlsinfo.wls.instances,
+            .last_used_epoch = epoch + 1,
+         };
+      }
+   }
 
    return tsd.gpu;
 }
@@ -419,6 +506,17 @@ update_pipeline_stats_dispatch(struct panvk_cmd_buffer *cmdbuf,
    }
 }
 
+static bool
+cs_push_ubos_dirty(const struct panvk_cmd_buffer *cmdbuf,
+                   const struct panvk_shader_variant *cs)
+{
+   if (!cs->fau.push_ubo_count)
+      return false;
+
+   return compute_state_dirty(cmdbuf, CS) ||
+          compute_sets_dirty(cmdbuf, cs->fau.push_ubo_set_mask);
+}
+
 static void
 cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
 {
@@ -449,17 +547,12 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
    if (!tsd)
       return;
 
-   if (compute_state_dirty(cmdbuf, DESC_STATE) ||
-       compute_state_dirty(cmdbuf, CS)) {
-      result = panvk_per_arch(cmd_prepare_push_descs)(
-         cmdbuf, desc_state, cs_desc_info->used_set_mask);
-      if (result != VK_SUCCESS)
-         return;
-   }
+   desc_state->push_set.consumed = true;
 
    panvk_per_arch(cmd_prepare_dispatch_sysvals)(cmdbuf, info);
 
-   result = prepare_driver_set(cmdbuf);
+   bool driver_set_updated = false;
+   result = prepare_driver_set(cmdbuf, &driver_set_updated);
    if (result != VK_SUCCESS)
       return;
 
@@ -468,6 +561,9 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
       (shader_uses_sysval(cs, compute, num_work_groups.x) ||
        shader_uses_sysval(cs, compute, num_work_groups.y) ||
        shader_uses_sysval(cs, compute, num_work_groups.z));
+   if (cs_push_ubos_dirty(cmdbuf, cs))
+      compute_state_set_dirty(cmdbuf, PUSH_UNIFORMS);
+
    uint64_t push_uniforms_gpu = cmdbuf->state.compute.push_uniforms;
    if (compute_state_dirty(cmdbuf, PUSH_UNIFORMS) ||
        !push_uniforms_gpu || indirect_patches_nwg) {
@@ -477,6 +573,12 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
       if (result != VK_SUCCESS)
          return;
       push_uniforms_gpu = push_uniforms.gpu;
+      if (cs->fau.push_ubo_count) {
+         struct cs_builder *cb =
+            panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_COMPUTE);
+         panvk_per_arch(cmd_emit_fau_push_ubos)(
+            cmdbuf, cb, desc_state, cs, push_uniforms.gpu, 1, false, false);
+      }
       /* Indirect dispatch patches num_work_groups directly in GPU memory, so
        * never cache that FAU buffer for reuse by a later direct dispatch. */
       cmdbuf->state.compute.push_uniforms =
@@ -484,8 +586,9 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
       compute_state_set_dirty(cmdbuf, PUSH_UNIFORMS);
    }
 
-   if (compute_state_dirty(cmdbuf, CS) ||
-       compute_state_dirty(cmdbuf, DESC_STATE)) {
+   if (driver_set_updated || !cs_desc_state->res_table ||
+       compute_state_dirty(cmdbuf, CS) ||
+       compute_sets_dirty(cmdbuf, cs_desc_info->used_set_mask)) {
       result = panvk_per_arch(cmd_prepare_shader_res_table)(
          cmdbuf, desc_state, cs_desc_info, cs_desc_state, 1);
       if (result != VK_SUCCESS)
@@ -495,7 +598,7 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
    struct cs_builder *b = panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_COMPUTE);
 
    /* Copy the global TLS pointer and size to the per-job TSD. */
-   if (cs->info.tls_size) {
+   if (cs->info.tls_size && tsd != cmdbuf->state.tls.desc.gpu) {
       cs_move64_to(b, cs_scratch_reg64(b, 0), cmdbuf->state.tls.desc.gpu);
       cs_load32_to(b, cs_scratch_reg32(b, 4), cs_scratch_reg64(b, 0), 0);
       cs_load64_to(b, cs_scratch_reg64(b, 2), cs_scratch_reg64(b, 0), 8);
@@ -546,6 +649,22 @@ panvk_per_arch(CmdDispatchBase)(VkCommandBuffer commandBuffer,
    panvk_per_arch(panvk_instr_end_work_async)(
       PANVK_SUBQUEUE_COMPUTE, cmdbuf, PANVK_INSTR_WORK_TYPE_DISPATCH,
       &instr_info, cs_defer(dev->csf.sb.all_iters_mask, 0));
+}
+
+void
+panvk_per_arch(cmd_dispatch_indirect_addr)(struct panvk_cmd_buffer *cmdbuf,
+                                           uint64_t buffer_dev_addr)
+{
+   /* Use PANVK_CSF_BARRIER_WAIT (not SYNC) so callers inside GPU-driven
+    * variable-iteration cs_while/cs_if blocks never desynchronize the CPU
+    * relative_sync_point from GPU sync64_add counts.
+    */
+   struct panvk_dispatch_info info = {
+      .indirect.buffer_dev_addr = buffer_dev_addr,
+      .barrier = PANVK_CSF_BARRIER_WAIT,
+   };
+
+   cmd_dispatch(cmdbuf, &info);
 }
 
 VKAPI_ATTR void VKAPI_CALL

@@ -278,6 +278,9 @@ struct panvk_cs_crc_deps {
 
 struct panvk_cs_deps {
    bool needs_fb_barrier;
+   bool dirty_vs_push_ubo;
+   bool dirty_fs_push_ubo;
+   bool dirty_cs_push_ubo;
 
    struct {
       uint32_t wait_sb_mask;
@@ -469,6 +472,13 @@ struct panvk_cs_state {
     * Needs to be offset with the subqueue sync point. */
    int32_t relative_sync_point;
 
+   /* Barrier activity tracking (primary command buffers only):
+    * Snapshot of cs_builder cursor immediately after the last barrier. Any
+    * non-barrier CS emission advances (cur_chunk, pos), marking this subqueue
+    * as having new unwaited work. */
+   void *last_barrier_chunk;
+   uint32_t last_barrier_pos;
+
    struct cs_tracing_ctx tracing;
 };
 
@@ -616,7 +626,6 @@ struct panvk_cmd_buffer {
    struct panvk_pool cs_pool;
    struct panvk_pool desc_pool;
    struct panvk_pool tls_pool;
-   struct list_head push_sets;
 
    struct {
       struct u_trace uts[PANVK_SUBQUEUE_COUNT];
@@ -633,6 +642,9 @@ struct panvk_cmd_buffer {
       bool uses_poly_heap;
       bool contains_event_waits;
       uint8_t work_subqueues;
+      uint8_t barrier_unsynced_src[PANVK_SUBQUEUE_COUNT];
+      uint8_t barrier_ro_l1_dirty;
+      uint8_t barrier_push_ubo_dirty;
       uint64_t draw_count;
       struct panvk_event_ref *events;
       uint32_t event_count;
@@ -1032,6 +1044,12 @@ panvk_per_arch(calculate_task_axis_and_increment)(
    assert(*task_increment > 0);
 }
 
+void panvk_per_arch(cmd_emit_fau_push_ubos)(
+   struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
+   const struct panvk_descriptor_state *desc_state,
+   const struct panvk_shader_variant *shader, uint64_t push_uniforms_gpu,
+   uint32_t repeat_count, bool can_inherit_srt, bool is_fs);
+
 void panvk_per_arch(cmd_dispatch_shader)(
    struct panvk_cmd_buffer *cmdbuf,
    const struct panvk_shader_variant *cs,
@@ -1048,6 +1066,7 @@ panvk_get_subqueue_stages(enum panvk_subqueue_id subqueue)
              VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
              VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
              VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+             VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
              VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT;
    case PANVK_SUBQUEUE_FRAGMENT:
       return VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
@@ -1059,6 +1078,9 @@ panvk_get_subqueue_stages(enum panvk_subqueue_id subqueue)
              VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT;
    case PANVK_SUBQUEUE_COMPUTE:
       return VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+             VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+             VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
+             VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
              VK_PIPELINE_STAGE_2_COPY_BIT |
              VK_PIPELINE_STAGE_2_COPY_INDIRECT_BIT_KHR |
              VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT |
@@ -1119,6 +1141,21 @@ vk_stages_to_subqueue_mask(VkPipelineStageFlags2 vk_stages,
 
 void panvk_per_arch(emit_barrier)(struct panvk_cmd_buffer *cmdbuf,
                                   struct panvk_cs_deps deps);
+
+static inline void
+panvk_cs_barrier_state_reset_dirty(struct panvk_cmd_buffer *cmdbuf)
+{
+   const uint8_t all = BITFIELD_MASK(PANVK_SUBQUEUE_COUNT);
+
+   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+      struct panvk_cs_state *cs_state = &cmdbuf->state.cs[i];
+      cmdbuf->state.barrier_unsynced_src[i] = all;
+      cs_state->last_barrier_chunk = cs_state->builder.cur_chunk.buffer.cpu;
+      cs_state->last_barrier_pos = cs_state->builder.cur_chunk.pos;
+   }
+   cmdbuf->state.barrier_ro_l1_dirty = all;
+   cmdbuf->state.barrier_push_ubo_dirty = all;
+}
 
 VkResult panvk_per_arch(cmd_init_poly_heap)(struct panvk_cmd_buffer *cmdbuf);
 

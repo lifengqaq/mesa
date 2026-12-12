@@ -19,6 +19,19 @@ enum panvk_cmd_compute_dirty_state {
    PANVK_CMD_COMPUTE_DIRTY_STATE_COUNT,
 };
 
+#if PAN_ARCH >= 10
+#define PANVK_WLS_CACHE_MAX 16
+
+struct panvk_wls_cache_entry {
+   uint64_t gpu;
+   uint64_t tsd_gpu;
+   uint32_t size;
+   uint32_t wls_size;
+   uint32_t wls_instances;
+   uint32_t last_used_epoch;
+};
+#endif
+
 struct panvk_cmd_compute_state {
    struct panvk_descriptor_state desc_state;
    const struct panvk_shader *shader;
@@ -29,6 +42,15 @@ struct panvk_cmd_compute_state {
       struct panvk_shader_desc_state desc;
    } cs;
    BITSET_DECLARE(dirty, PANVK_CMD_COMPUTE_DIRTY_STATE_COUNT);
+#if PAN_ARCH >= 10
+   uint32_t csf_dirty_sets;
+   bool csf_dirty_sets_valid;
+   struct {
+      uint32_t epoch;
+      uint8_t count;
+      struct panvk_wls_cache_entry entries[PANVK_WLS_CACHE_MAX];
+   } wls_cache;
+#endif
 };
 
 #define compute_state_dirty(__cmdbuf, __name)                                  \
@@ -38,8 +60,16 @@ struct panvk_cmd_compute_state {
 #define compute_state_set_dirty(__cmdbuf, __name)                              \
    BITSET_SET((__cmdbuf)->state.compute.dirty, PANVK_CMD_COMPUTE_DIRTY_##__name)
 
+#if PAN_ARCH >= 10
+#define compute_state_clear_all_dirty(__cmdbuf)                                \
+   do {                                                                        \
+      BITSET_ZERO((__cmdbuf)->state.compute.dirty);                            \
+      (__cmdbuf)->state.compute.csf_dirty_sets_valid = false;                  \
+   } while (0)
+#else
 #define compute_state_clear_all_dirty(__cmdbuf)                                \
    BITSET_ZERO((__cmdbuf)->state.compute.dirty)
+#endif
 
 #define clear_dirty_after_dispatch(__cmdbuf)                                   \
    do {                                                                        \
@@ -66,6 +96,9 @@ enum panvk_csf_barrier {
 
 void panvk_per_arch(cmd_signal_barrier)(
    struct panvk_cmd_buffer *cmdbuf, enum panvk_csf_barrier barrier);
+
+void panvk_per_arch(cmd_dispatch_indirect_addr)(
+   struct panvk_cmd_buffer *cmdbuf, uint64_t buffer_dev_addr);
 #endif
 
 struct panvk_dispatch_info {
