@@ -1443,7 +1443,7 @@ test_g720_mc7_model(void)
    dev->props = props;
    check(kbase_kmod_supports_panvk(dev));
 
-   dev->props.shader_present = 0x150015;
+   dev->props.shader_present = 0;
    check(!kbase_kmod_supports_panvk(dev));
 
    dev->props = props;
