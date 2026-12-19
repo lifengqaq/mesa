@@ -111,6 +111,8 @@ panvk_per_arch(CmdResetEvent2)(VkCommandBuffer commandBuffer, VkEvent _event,
                                VkPipelineStageFlags2 stageMask)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   panvk_per_arch(cmd_flush_deferred_rp_end)(cmdbuf);
+   panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, NULL);
    VK_FROM_HANDLE(panvk_event, event, _event);
 
    VkResult track_result = panvk_per_arch(cmd_buffer_track_event)(
@@ -153,6 +155,8 @@ panvk_per_arch(CmdResetEvent2)(VkCommandBuffer commandBuffer, VkEvent _event,
 
          cs_default(b) {
             cs_move32_to(b, seqno, 0);
+            if (i == PANVK_SUBQUEUE_VERTEX_TILER)
+               cmdbuf->state.vt_has_unwaited_writes = true;
             cs_sync32_set(b, false, panvk_cs_signal_scope(cmdbuf), seqno,
                           sync_addr,
                           cs_defer(sb_mask | SB_MASK(DEFERRED_FLUSH),
@@ -194,6 +198,8 @@ panvk_per_arch(CmdSetEvent2)(VkCommandBuffer commandBuffer, VkEvent _event,
                              const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   panvk_per_arch(cmd_flush_deferred_rp_end)(cmdbuf);
+   panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, NULL);
    VK_FROM_HANDLE(panvk_event, event, _event);
 
    VkResult track_result = panvk_per_arch(cmd_buffer_track_event)(
@@ -267,6 +273,8 @@ panvk_per_arch(CmdSetEvent2)(VkCommandBuffer commandBuffer, VkEvent _event,
             }
 
             cs_move32_to(b, seqno, 1);
+            if (i == PANVK_SUBQUEUE_VERTEX_TILER)
+               cmdbuf->state.vt_has_unwaited_writes = true;
             cs_sync32_set(b, false, panvk_cs_signal_scope(cmdbuf), seqno,
                           sync_addr,
                           cs_defer(sb_mask | SB_MASK(DEFERRED_FLUSH),
@@ -389,6 +397,9 @@ cmd_wait_event(struct panvk_cmd_buffer *cmdbuf, struct panvk_event *event,
          panvk_per_arch(cmd_invalidate_crc)(b, crc.addrs[i]);
 
       uint32_t other_dst = dst_mask & ~BITFIELD_BIT(exec);
+      if (crc.count > 0 && exec == PANVK_SUBQUEUE_VERTEX_TILER &&
+          !(other_dst & BITFIELD_BIT(PANVK_SUBQUEUE_FRAGMENT)))
+         cmdbuf->state.vt_has_unwaited_writes = true;
 
       if (other_dst) {
          struct panvk_cs_deps post = {0};
@@ -411,6 +422,8 @@ panvk_per_arch(CmdWaitEvents2)(VkCommandBuffer commandBuffer,
                                const VkDependencyInfo *pDependencyInfos)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   panvk_per_arch(cmd_flush_deferred_rp_end)(cmdbuf);
+   panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, NULL);
    if (eventCount)
       cmdbuf->state.contains_event_waits = true;
 

@@ -5,12 +5,6 @@ on:
     branches:
       - port/g720-mc7-vulkan-zink
   workflow_dispatch:
-    inputs:
-      build_rootfs:
-        description: Build Debian 13 Niri for Anland 5
-        type: boolean
-        default: true
-
 permissions:
   contents: read
 
@@ -105,50 +99,4 @@ jobs:
         with:
           name: panvk-kbase-zink-${{ matrix.profile }}-arm64
           path: out/
-          retention-days: 7
-
-  niri-anland5:
-    needs: build
-    if: github.event_name == 'push' || inputs.build_rootfs
-    runs-on: ubuntu-24.04-arm
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          sparse-checkout: .github
-          persist-credentials: false
-      - uses: actions/checkout@v5
-        with:
-          repository: lifengqaq/Droidspaces-rootfs-Desktop-builder
-          ref: 8ef114501298155d6177be9326c37e2fb1c9024d
-          path: builder
-          persist-credentials: false
-      - uses: actions/download-artifact@v5
-        with:
-          name: panvk-kbase-zink-o3-arm64
-          path: driver
-      - name: Check and unpack the tested O3 runtime
-        working-directory: driver
-        run: |
-          sha256sum -c SHA256SUMS
-          mkdir runtime
-          tar -xJf mesa-panvk-zink-runtime.tar.xz -C runtime
-      - name: Build Debian 13 with Niri and Anland 5
-        working-directory: builder
-        run: |
-          git apply ../.github/anland5-rootfs.patch
-          bash build_rootfs-native.sh -i Debian-13 -K niri -L true -B anland-wayland \
-            -v "g720-mc7-anland5-${GITHUB_SHA:0:12}" -u Gold -P none \
-            -p "$GITHUB_WORKSPACE/driver/runtime" -c false -g true -h true \
-            -a false -b true -d false -e true -f false -n true -S false
-          tar -xJOf Debian-13-niri-*.tar.xz container.config > imported.conf
-          grep -x 'enable_gpu_mode=1' imported.conf
-          grep -x 'enable_anland=1' imported.conf
-          sha256sum Debian-13-niri-*.tar.xz > SHA256SUMS
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Debian-13-niri-anland5-g720-mc7-arm64
-          path: |
-            builder/Debian-13-niri-*.tar.xz
-            builder/SHA256SUMS
-          compression-level: 0
           retention-days: 7

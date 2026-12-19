@@ -3626,8 +3626,13 @@ zink_batch_rp(struct zink_context *ctx)
 {
    assert(!(ctx->in_rp && ctx->rp_changed));
    if (!ctx->track_renderpasses && !ctx->blitting) {
-      if (ctx->rp_tc_info_updated)
+      if (ctx->rp_tc_info_updated) {
          zink_parse_tc_info(ctx);
+         if (ctx->in_rp && !ctx->rp_layout_changed) {
+            ctx->rp_tc_info_updated = false;
+            return;
+         }
+      }
    }
    if (ctx->in_rp && !ctx->rp_layout_changed)
       return;
@@ -3717,6 +3722,8 @@ zink_batch_no_rp_safe(struct zink_context *ctx)
       }
    }
    ctx->in_rp = false;
+   if (!ctx->track_renderpasses)
+      ctx->rp_tc_info_updated = true;
    for (unsigned i = 0; i < ctx->fb_state.nr_cbufs; i++) {
       ctx->dynamic_fb.attachments[i].resolveImageView = VK_NULL_HANDLE;
       if (ctx->fb_state.cbufs[i].texture && ctx->dynamic_fb.attachments[i].storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE)
@@ -6007,6 +6014,8 @@ zink_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    ctx->base.resource_copy_region = zink_resource_copy_region;
    ctx->base.image_copy_buffer = zink_image_copy_buffer;
    ctx->base.blit = zink_blit;
+   if (screen->info.driver_props.driverID == VK_DRIVER_ID_MESA_PANVK)
+      ctx->base.generate_mipmap = zink_generate_mipmap;
    ctx->base.create_stream_output_target = zink_create_stream_output_target;
    ctx->base.stream_output_target_destroy = zink_stream_output_target_destroy;
 
@@ -6264,7 +6273,8 @@ zink_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    if (is_compute_only || zink_debug & ZINK_DEBUG_NOREORDER)
       ctx->no_reorder = true;
 
-   if (!(flags & PIPE_CONTEXT_PREFER_THREADED) || flags & PIPE_CONTEXT_COMPUTE_ONLY) {
+   if (!screen->threaded || !(flags & PIPE_CONTEXT_PREFER_THREADED) ||
+       (flags & PIPE_CONTEXT_COMPUTE_ONLY)) {
       return &ctx->base;
    }
 

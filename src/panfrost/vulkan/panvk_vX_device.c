@@ -125,16 +125,50 @@ panvk_device_init_mempools(struct panvk_device *dev)
       1000000ull;
    for (unsigned i = 0; i < PANVK_SLAB_CACHE_COUNT; i++)
       panvk_slab_cache_init(&dev->slab_cache[i], slab_cache_window_ns);
+   simple_mtx_init(&dev->dummy_sampler.lock, mtx_plain);
 }
 
 static void
 panvk_device_cleanup_mempools(struct panvk_device *dev)
 {
+   panvk_pool_free_mem(&dev->dummy_sampler.mem);
+   simple_mtx_destroy(&dev->dummy_sampler.lock);
    for (unsigned i = 0; i < PANVK_SLAB_CACHE_COUNT; i++)
       panvk_slab_cache_finish(&dev->slab_cache[i]);
    panvk_pool_cleanup(&dev->mempools.rw);
    panvk_pool_cleanup(&dev->mempools.rw_nc);
    panvk_pool_cleanup(&dev->mempools.exec);
+}
+
+uint64_t
+panvk_per_arch(device_get_dummy_sampler_addr_slow)(struct panvk_device *dev)
+{
+   uint64_t addr = p_atomic_read(&dev->dummy_sampler.dev_addr);
+   if (addr)
+      return addr;
+
+#if PAN_ARCH >= 10
+   simple_mtx_lock(&dev->dummy_sampler.lock);
+   addr = p_atomic_read(&dev->dummy_sampler.dev_addr);
+   if (!addr) {
+      struct panvk_pool_alloc_info dummy_sampler_alloc = {
+         .size = PANVK_DESCRIPTOR_SIZE,
+         .alignment = PANVK_DESCRIPTOR_SIZE,
+      };
+      struct panvk_priv_mem mem =
+         panvk_pool_alloc_mem(&dev->mempools.rw, dummy_sampler_alloc);
+      if (panvk_priv_mem_check_alloc(mem)) {
+         panvk_priv_mem_write_desc(mem, 0, SAMPLER, cfg) {
+            cfg.clamp_integer_array_indices = false;
+         }
+         dev->dummy_sampler.mem = mem;
+         addr = panvk_priv_mem_dev_addr(mem);
+         p_atomic_set(&dev->dummy_sampler.dev_addr, addr);
+      }
+   }
+   simple_mtx_unlock(&dev->dummy_sampler.lock);
+#endif
+   return addr;
 }
 
 /* On JM, this is called during device initialization. On CSF, panthor doesn't
@@ -548,11 +582,9 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
       &dispatch_table, &panvk_per_arch(device_entrypoints), PAN_ARCH > 9);
    vk_device_dispatch_table_from_entrypoints(&dispatch_table,
                                              &panvk_device_entrypoints, false);
-   /* Swapchain entry points are only registered when WSI is actually set up;
-    * for kbase that means the software presentation path. */
+   /* Swapchain entry points stay in lock-step with physical-device WSI setup. */
    if (!panvk_physical_device_uses_kbase(physical_device) ||
-       getenv("PANVK_KBASE_WSI_SW") != NULL ||
-       getenv("PANVK_KBASE_WSI_NATIVE") != NULL)
+       panvk_kbase_wsi_mode() != PANVK_KBASE_WSI_DISABLED)
       vk_device_dispatch_table_from_entrypoints(&dispatch_table,
                                                 &wsi_device_entrypoints, false);
 #ifdef HAVE_PAN_KMOD_KBASE

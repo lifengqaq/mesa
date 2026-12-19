@@ -354,6 +354,10 @@ panvk_cmd_reset_timestamp_queries(struct panvk_cmd_buffer *cmd,
                                   struct panvk_query_pool *pool,
                                   uint32_t first_query, uint32_t query_count)
 {
+   /* Timestamp reset emits cs_store64() loops on VT with no barrier to
+    * FRAGMENT/COMPUTE, so VT must clean L2 at submit end. */
+   cmd->state.vt_has_unwaited_writes = true;
+
    for (int sq = 0; sq < PANVK_SUBQUEUE_COUNT; ++sq) {
       struct cs_builder *b = panvk_get_cs_builder(cmd, sq);
 
@@ -1190,6 +1194,8 @@ panvk_per_arch(CmdResetQueryPool)(VkCommandBuffer commandBuffer,
                                   uint32_t queryCount)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
+   panvk_per_arch(cmd_flush_deferred_rp_end)(cmd);
+   panvk_per_arch(cmd_flush_deferred_clears)(cmd, NULL);
    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
 
    if (queryCount == 0)
@@ -1224,6 +1230,8 @@ panvk_per_arch(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
                                         uint32_t index)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
+   panvk_per_arch(cmd_flush_deferred_rp_end)(cmd);
+   panvk_per_arch(cmd_flush_deferred_clears)(cmd, NULL);
    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
 
    assert(index < PANVK_MAX_XFB_STREAMS);
@@ -1258,6 +1266,8 @@ panvk_per_arch(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
                                       uint32_t index)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
+   panvk_per_arch(cmd_flush_deferred_rp_end)(cmd);
+   panvk_per_arch(cmd_flush_deferred_clears)(cmd, NULL);
    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
 
    assert(index < PANVK_MAX_XFB_STREAMS);
@@ -1292,6 +1302,8 @@ panvk_per_arch(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer,
                                    VkQueryPool queryPool, uint32_t query)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
+   panvk_per_arch(cmd_flush_deferred_rp_end)(cmd);
+   panvk_per_arch(cmd_flush_deferred_clears)(cmd, NULL);
    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
 
    panvk_cmd_write_timestamp_query(cmd, stage, pool, query);
@@ -1304,6 +1316,8 @@ panvk_per_arch(CmdCopyQueryPoolResults)(
    VkDeviceSize stride, VkQueryResultFlags flags)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
+   panvk_per_arch(cmd_flush_deferred_rp_end)(cmd);
+   panvk_per_arch(cmd_flush_deferred_clears)(cmd, NULL);
    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
    VK_FROM_HANDLE(panvk_buffer, dst_buffer, dstBuffer);
 

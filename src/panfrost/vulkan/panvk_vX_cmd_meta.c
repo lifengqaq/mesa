@@ -803,6 +803,8 @@ meta_gfx_end(struct panvk_cmd_buffer *cmdbuf,
    cmdbuf->state.gfx.vk_meta = false;
 #if PAN_ARCH >= 10
    cmdbuf->state.gfx.csf_dirty_sets_valid = false;
+   cmdbuf->state.gfx.zsd_cache.valid = false;
+   cmdbuf->state.gfx.dcd_cache.valid_mask = 0;
    cmdbuf->state.gfx.fs.unused = false;
    cmdbuf->state.cond_render.enabled = save_ctx->cond_render_enabled;
    cmdbuf->state.cond_render.inherited = save_ctx->cond_render_inherited;
@@ -810,11 +812,22 @@ meta_gfx_end(struct panvk_cmd_buffer *cmdbuf,
 #endif
 }
 
-VKAPI_ATTR void VKAPI_CALL
-panvk_per_arch(CmdBlitImage2)(VkCommandBuffer commandBuffer,
-                              const VkBlitImageInfo2 *pBlitImageInfo)
+#if PAN_ARCH >= 10
+static bool
+panvk_blit_downscale_2x_enabled(void)
 {
-   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   static int enabled = -1;
+   if (unlikely(enabled < 0)) {
+      const char *env = getenv("PANVK_BLIT_DOWNSCALE_2X");
+      enabled = (!env || strcmp(env, "0") != 0) ? 1 : 0;
+   }
+   return enabled != 0;
+}
+
+static void
+emit_single_blit2(struct panvk_cmd_buffer *cmdbuf,
+                  const VkBlitImageInfo2 *pBlitImageInfo)
+{
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_graphics_save_ctx save = {0};
 
@@ -823,11 +836,258 @@ panvk_per_arch(CmdBlitImage2)(VkCommandBuffer commandBuffer,
    meta_gfx_end(cmdbuf, &save);
 }
 
+static void
+emit_downscale_blit2(struct panvk_cmd_buffer *cmdbuf,
+                     const struct panvk_deferred_blit *b1,
+                     const VkBlitImageInfo2 *b2)
+{
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   VK_FROM_HANDLE(panvk_image, img, b1->info.dstImage);
+   const VkImageBlit2 *r2 = &b2->pRegions[0];
+   struct panvk_cmd_meta_graphics_save_ctx save = {0};
+
+   const VkImageViewUsageCreateInfo dst2_view_usage = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+   };
+   const VkImageViewCreateInfo dst2_view_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .pNext = &dst2_view_usage,
+      .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
+      .image = b1->info.dstImage,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = img->vk.format,
+      .subresourceRange = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .baseMipLevel = r2->dstSubresource.mipLevel,
+         .levelCount = 1,
+         .baseArrayLayer = r2->dstSubresource.baseArrayLayer,
+         .layerCount = 1,
+      },
+   };
+
+   VkImageView dst2_view = VK_NULL_HANDLE;
+   VkResult result = vk_meta_create_image_view(&cmdbuf->vk, &dev->meta,
+                                               &dst2_view_info, &dst2_view);
+   if (unlikely(result != VK_SUCCESS)) {
+      emit_single_blit2(cmdbuf, &b1->info);
+      if (b1->barrier_count > 0) {
+         const VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = b1->barrier_count,
+            .pImageMemoryBarriers = b1->barriers,
+         };
+         panvk_per_arch(CmdPipelineBarrier2)(panvk_cmd_buffer_to_handle(cmdbuf),
+                                             &dep);
+      }
+      emit_single_blit2(cmdbuf, b2);
+      return;
+   }
+
+   meta_gfx_start(cmdbuf, &save);
+   cmdbuf->state.meta_downscale_dst_view = dst2_view;
+   cmdbuf->state.meta_downscale_dst_layout = b2->dstImageLayout;
+   vk_meta_blit_image2(&cmdbuf->vk, &dev->meta, &b1->info);
+   cmdbuf->state.meta_downscale_dst_view = VK_NULL_HANDLE;
+   meta_gfx_end(cmdbuf, &save);
+}
+
+static bool
+blit_can_defer_downscale_2x(struct panvk_cmd_buffer *cmdbuf,
+                            const VkBlitImageInfo2 *info)
+{
+   if (!panvk_blit_downscale_2x_enabled() ||
+       cmdbuf->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       cmdbuf->state.cond_render.enabled ||
+       cmdbuf->state.in_rendering ||
+       info->pNext != NULL ||
+       info->regionCount != 1 ||
+       info->filter != VK_FILTER_LINEAR ||
+       info->srcImage != info->dstImage)
+      return false;
+
+   const VkImageBlit2 *r = &info->pRegions[0];
+   if (r->pNext != NULL ||
+       r->srcSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+       r->dstSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+       r->srcSubresource.layerCount != 1 ||
+       r->dstSubresource.layerCount != 1 ||
+       r->srcSubresource.baseArrayLayer != r->dstSubresource.baseArrayLayer ||
+       r->dstSubresource.mipLevel != r->srcSubresource.mipLevel + 1)
+      return false;
+
+   VK_FROM_HANDLE(panvk_image, img, info->dstImage);
+   if (img->vk.image_type != VK_IMAGE_TYPE_2D ||
+       img->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+       img->plane_count != 1 ||
+       r->dstSubresource.mipLevel + 1 >= img->vk.mip_levels)
+      return false;
+
+   const enum pipe_format pipe_fmt = vk_format_to_pipe_format(img->vk.format);
+   if (util_format_is_srgb(pipe_fmt) ||
+       !img->planes[0].image.mod_handler->supports_msaa_average(pipe_fmt))
+      return false;
+
+   const VkExtent3D dst1_ext =
+      vk_image_mip_level_extent(&img->vk, r->dstSubresource.mipLevel);
+   if (r->dstOffsets[0].x != 0 || r->dstOffsets[0].y != 0 ||
+       r->dstOffsets[0].z != 0 ||
+       r->dstOffsets[1].x != (int32_t)dst1_ext.width ||
+       r->dstOffsets[1].y != (int32_t)dst1_ext.height ||
+       r->dstOffsets[1].z != 1)
+      return false;
+
+   if (dst1_ext.width < 2 || dst1_ext.height < 2)
+      return false;
+
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   struct panvk_physical_device *phys_dev =
+      to_panvk_physical_device(dev->vk.physical);
+   struct pan_fb_layout test_fb = {
+      .sample_count = 1,
+      .downscale_rts = true,
+      .rt_count = 2,
+      .rt_formats = { pipe_fmt, pipe_fmt },
+      .tile_rt_budget_B = pan_query_optimal_tib_size(PAN_ARCH, phys_dev->model),
+      .tile_z_budget_B = pan_query_optimal_z_tib_size(PAN_ARCH, phys_dev->model),
+   };
+   GENX(pan_select_fb_tile_size)(&test_fb);
+
+   return test_fb.tile_size_px == 32 * 32 ||
+          (PAN_ARCH >= 12 && test_fb.tile_size_px == 64 * 64);
+}
+
+static bool
+blits_can_coalesce_downscale_2x(const struct panvk_deferred_blit *b1,
+                                const VkBlitImageInfo2 *b2)
+{
+   if (b2->pNext != NULL ||
+       b2->regionCount != 1 ||
+       b2->filter != VK_FILTER_LINEAR ||
+       b2->srcImage != b1->info.dstImage ||
+       b2->dstImage != b1->info.dstImage)
+      return false;
+
+   const VkImageBlit2 *r1 = &b1->region;
+   const VkImageBlit2 *r2 = &b2->pRegions[0];
+   if (r2->pNext != NULL ||
+       r2->srcSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+       r2->dstSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+       r2->srcSubresource.mipLevel != r1->dstSubresource.mipLevel ||
+       r2->dstSubresource.mipLevel != r1->dstSubresource.mipLevel + 1 ||
+       r2->srcSubresource.baseArrayLayer != r1->dstSubresource.baseArrayLayer ||
+       r2->dstSubresource.baseArrayLayer != r1->dstSubresource.baseArrayLayer ||
+       r2->srcSubresource.layerCount != 1 ||
+       r2->dstSubresource.layerCount != 1)
+      return false;
+
+   VK_FROM_HANDLE(panvk_image, img, b2->dstImage);
+   const VkExtent3D dst2_ext =
+      vk_image_mip_level_extent(&img->vk, r2->dstSubresource.mipLevel);
+
+   /* Hardware MALI_RT_DOWNSCALE_2X computes an exact 2x2 box average of RT0
+    * pixels [0..2*W-1, 0..2*H-1]. Require the blit source rect to match
+    * [0,0]->[2*W,2*H] and dst rect to cover full [0,0]->[W,H] so the hardware
+    * result is bit-exact with VK_FILTER_LINEAR. */
+   if (r2->srcOffsets[0].x != 0 || r2->srcOffsets[0].y != 0 ||
+       r2->srcOffsets[0].z != 0 ||
+       r2->srcOffsets[1].x != (int32_t)(dst2_ext.width * 2) ||
+       r2->srcOffsets[1].y != (int32_t)(dst2_ext.height * 2) ||
+       r2->srcOffsets[1].z != 1 ||
+       r2->dstOffsets[0].x != 0 || r2->dstOffsets[0].y != 0 ||
+       r2->dstOffsets[0].z != 0 ||
+       r2->dstOffsets[1].x != (int32_t)dst2_ext.width ||
+       r2->dstOffsets[1].y != (int32_t)dst2_ext.height ||
+       r2->dstOffsets[1].z != 1)
+      return false;
+
+   return true;
+}
+
+void
+panvk_per_arch(flush_deferred_blit)(struct panvk_cmd_buffer *cmdbuf)
+{
+   if (!cmdbuf->state.deferred_blit.active)
+      return;
+
+   struct panvk_deferred_blit db = cmdbuf->state.deferred_blit;
+   db.info.pRegions = &db.region;
+   cmdbuf->state.deferred_blit.active = false;
+   cmdbuf->state.deferred_blit.barrier_count = 0;
+
+   emit_single_blit2(cmdbuf, &db.info);
+
+   if (db.barrier_count > 0) {
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = db.barrier_count,
+         .pImageMemoryBarriers = db.barriers,
+      };
+      panvk_per_arch(CmdPipelineBarrier2)(panvk_cmd_buffer_to_handle(cmdbuf),
+                                          &dep);
+   }
+}
+#endif
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdBlitImage2)(VkCommandBuffer commandBuffer,
+                              const VkBlitImageInfo2 *pBlitImageInfo)
+{
+   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+#if PAN_ARCH >= 10
+   if (unlikely(cmdbuf->state.deferred_blit.active)) {
+      if (blits_can_coalesce_downscale_2x(&cmdbuf->state.deferred_blit,
+                                          pBlitImageInfo)) {
+         struct panvk_deferred_blit db = cmdbuf->state.deferred_blit;
+         db.info.pRegions = &db.region;
+         cmdbuf->state.deferred_blit.active = false;
+         cmdbuf->state.deferred_blit.barrier_count = 0;
+         emit_downscale_blit2(cmdbuf, &db, pBlitImageInfo);
+         return;
+      }
+      panvk_per_arch(flush_deferred_blit)(cmdbuf);
+   }
+
+   VK_FROM_HANDLE(panvk_image, src_img, pBlitImageInfo->srcImage);
+   VK_FROM_HANDLE(panvk_image, dst_img, pBlitImageInfo->dstImage);
+   panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, &src_img->vk);
+   panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, &dst_img->vk);
+   if (unlikely(cmdbuf->state.deferred_rp.active))
+      panvk_per_arch(flush_deferred_rp_end)(cmdbuf);
+
+   if (blit_can_defer_downscale_2x(cmdbuf, pBlitImageInfo)) {
+      cmdbuf->state.deferred_blit.active = true;
+      cmdbuf->state.deferred_blit.info = *pBlitImageInfo;
+      cmdbuf->state.deferred_blit.region = pBlitImageInfo->pRegions[0];
+      cmdbuf->state.deferred_blit.info.pRegions =
+         &cmdbuf->state.deferred_blit.region;
+      cmdbuf->state.deferred_blit.barrier_count = 0;
+      return;
+   }
+
+   emit_single_blit2(cmdbuf, pBlitImageInfo);
+#else
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   struct panvk_cmd_meta_graphics_save_ctx save = {0};
+
+   meta_gfx_start(cmdbuf, &save);
+   vk_meta_blit_image2(&cmdbuf->vk, &dev->meta, pBlitImageInfo);
+   meta_gfx_end(cmdbuf, &save);
+#endif
+}
+
 VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdResolveImage2)(VkCommandBuffer commandBuffer,
                                  const VkResolveImageInfo2 *pResolveImageInfo)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+#if PAN_ARCH >= 10
+   VK_FROM_HANDLE(panvk_image, src_img, pResolveImageInfo->srcImage);
+   VK_FROM_HANDLE(panvk_image, dst_img, pResolveImageInfo->dstImage);
+   panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, &src_img->vk);
+   panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, &dst_img->vk);
+   panvk_per_arch(cmd_flush_deferred_rp_end)(cmdbuf);
+#endif
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_graphics_save_ctx save = {0};
 
@@ -886,6 +1146,9 @@ panvk_per_arch(CmdClearDepthStencilImage)(
    const VkImageSubresourceRange *pRanges)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+#if PAN_ARCH >= 10
+   panvk_per_arch(cmd_flush_deferred_rp_end)(cmdbuf);
+#endif
    VK_FROM_HANDLE(panvk_image, img, image);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_graphics_save_ctx save = {0};
@@ -905,6 +1168,9 @@ panvk_per_arch(CmdClearColorImage)(VkCommandBuffer commandBuffer, VkImage image,
                                    const VkImageSubresourceRange *pRanges)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+#if PAN_ARCH >= 10
+   panvk_per_arch(cmd_flush_deferred_rp_end)(cmdbuf);
+#endif
    VK_FROM_HANDLE(panvk_image, img, image);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_graphics_save_ctx save = {0};
@@ -921,12 +1187,229 @@ panvk_per_arch(CmdClearColorImage)(VkCommandBuffer commandBuffer, VkImage image,
    meta_gfx_end(cmdbuf, &save);
 }
 
+#if PAN_ARCH >= 10
+static bool
+panvk_csf_inline_copy_enabled(void)
+{
+   static int enabled = -1;
+   if (unlikely(enabled < 0)) {
+      const char *env = getenv("PANVK_CSF_INLINE_COPY");
+      enabled = (!env || strcmp(env, "0") != 0) ? 1 : 0;
+   }
+   return enabled != 0;
+}
+
+static bool
+csf_try_copy_memory_inline(struct panvk_cmd_buffer *cmdbuf,
+                           const VkCopyDeviceMemoryInfoKHR *info)
+{
+   if (!panvk_csf_inline_copy_enabled() || !info->regionCount)
+      return false;
+
+   uint64_t total_bytes = 0;
+   for (uint32_t i = 0; i < info->regionCount; i++) {
+      const VkDeviceMemoryCopyKHR *r = &info->pRegions[i];
+      const uint64_t size = r->srcRange.size;
+      if (!size)
+         continue;
+      if (size > 4096 ||
+          ((r->srcRange.address | r->dstRange.address | size) & 3ULL))
+         return false;
+      total_bytes += size;
+      if (total_bytes > 8192)
+         return false;
+   }
+
+   if (!total_bytes)
+      return true;
+
+   struct panvk_cs_state *cs_state = &cmdbuf->state.cs[PANVK_SUBQUEUE_COMPUTE];
+   struct cs_builder *b = &cs_state->builder;
+   const bool was_inline_only =
+      b->blocks.stack == NULL &&
+      ((b->cur_chunk.buffer.cpu == cs_state->last_barrier_chunk &&
+        b->cur_chunk.pos == cs_state->last_barrier_pos) ||
+       (cs_state->last_inline_copy_chunk != NULL &&
+        b->cur_chunk.buffer.cpu == cs_state->last_inline_copy_chunk &&
+        b->cur_chunk.pos == cs_state->last_inline_copy_pos));
+   struct cs_index src_ptr = cs_scratch_reg64(b, 0);
+   struct cs_index dst_ptr = cs_scratch_reg64(b, 2);
+
+#if PAN_ARCH >= 12
+   STATIC_ASSERT(CS_REG_SCRATCH_COUNT >= 38);
+   const uint32_t burst_bytes = 64u;
+   const uint32_t step_bytes = 128u;
+#else
+   STATIC_ASSERT(CS_REG_SCRATCH_COUNT >= 14);
+   const uint32_t burst_bytes = 32u;
+   const uint32_t step_bytes = 32u;
+#endif
+
+   for (uint32_t i = 0; i < info->regionCount; i++) {
+      const VkDeviceMemoryCopyKHR *r = &info->pRegions[i];
+      const uint32_t size = (uint32_t)r->srcRange.size;
+      if (!size)
+         continue;
+
+      cs_move64_to(b, src_ptr, r->srcRange.address);
+      cs_move64_to(b, dst_ptr, r->dstRange.address);
+
+      uint32_t rem_bytes = size;
+      if (size > 256u) {
+         const uint32_t iters = size / step_bytes;
+         struct cs_index cnt = cs_scratch_reg32(b, 4);
+         cs_move32_to(b, cnt, iters);
+         cs_while(b, MALI_CS_CONDITION_GREATER, cnt) {
+#if PAN_ARCH >= 12
+            struct cs_index d0 = cs_scratch_reg_tuple(b, 6, 16);
+            struct cs_index d1 = cs_scratch_reg_tuple(b, 22, 16);
+            cs_load_to(b, d0, src_ptr, BITFIELD_MASK(16), 0);
+            cs_load_to(b, d1, src_ptr, BITFIELD_MASK(16), 64);
+            cs_flush_loads(b);
+            cs_store(b, d0, dst_ptr, BITFIELD_MASK(16), 0);
+            cs_store(b, d1, dst_ptr, BITFIELD_MASK(16), 64);
+            cs_flush_stores(b);
+#else
+            struct cs_index d0 = cs_scratch_reg_tuple(b, 6, 8);
+            cs_load_to(b, d0, src_ptr, BITFIELD_MASK(8), 0);
+            cs_flush_loads(b);
+            cs_store(b, d0, dst_ptr, BITFIELD_MASK(8), 0);
+            cs_flush_stores(b);
+#endif
+            cs_add_imm64(b, src_ptr, src_ptr, (int32_t)step_bytes);
+            cs_add_imm64(b, dst_ptr, dst_ptr, (int32_t)step_bytes);
+            cs_add_imm32(b, cnt, cnt, -1);
+         }
+         rem_bytes = size - iters * step_bytes;
+      }
+
+      for (uint32_t off = 0; off < rem_bytes; ) {
+#if PAN_ARCH >= 12
+         if (off + burst_bytes < rem_bytes) {
+            const uint32_t c0 = burst_bytes;
+            const uint32_t w0 = c0 / 4u;
+            const uint32_t c1 = MIN2(burst_bytes, rem_bytes - (off + burst_bytes));
+            const uint32_t w1 = c1 / 4u;
+            struct cs_index d0 = cs_scratch_reg_tuple(b, 4, w0);
+            struct cs_index d1 = cs_scratch_reg_tuple(b, 20, w1);
+
+            cs_load_to(b, d0, src_ptr, BITFIELD_MASK(w0), (int32_t)off);
+            cs_load_to(b, d1, src_ptr, BITFIELD_MASK(w1),
+                       (int32_t)(off + burst_bytes));
+            cs_flush_loads(b);
+            cs_store(b, d0, dst_ptr, BITFIELD_MASK(w0), (int32_t)off);
+            cs_store(b, d1, dst_ptr, BITFIELD_MASK(w1),
+                     (int32_t)(off + burst_bytes));
+            cs_flush_stores(b);
+            off += c0 + c1;
+            continue;
+         }
+#endif
+         const uint32_t c0 = MIN2(burst_bytes, rem_bytes - off);
+         const uint32_t w0 = c0 / 4u;
+         struct cs_index d0 = cs_scratch_reg_tuple(b, 4, w0);
+
+         cs_load_to(b, d0, src_ptr, BITFIELD_MASK(w0), (int32_t)off);
+         cs_flush_loads(b);
+         cs_store(b, d0, dst_ptr, BITFIELD_MASK(w0), (int32_t)off);
+         cs_flush_stores(b);
+         off += c0;
+      }
+   }
+
+   if (was_inline_only && b->blocks.stack == NULL) {
+      cs_state->last_inline_copy_chunk = b->cur_chunk.buffer.cpu;
+      cs_state->last_inline_copy_pos = b->cur_chunk.pos;
+   } else {
+      cs_state->last_inline_copy_chunk = NULL;
+      cs_state->last_inline_copy_pos = 0;
+   }
+
+   return true;
+}
+
+static bool
+csf_try_fill_buffer_inline(struct panvk_cmd_buffer *cmdbuf,
+                           uint64_t addr, uint64_t range, uint32_t data)
+{
+   if (!panvk_csf_inline_copy_enabled() || !range || range > 512 ||
+       ((addr | range) & 3ULL))
+      return false;
+
+   struct cs_builder *b = panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_COMPUTE);
+   struct cs_index dst_ptr = cs_scratch_reg64(b, 0);
+
+#if PAN_ARCH >= 12
+   const uint32_t max_words = 16u;
+#else
+   const uint32_t max_words = 8u;
+#endif
+   const uint32_t total_words = (uint32_t)(range / 4u);
+   const uint32_t init_words = MIN2(total_words, max_words);
+
+   cs_move64_to(b, dst_ptr, addr);
+   for (uint32_t w = 0; w < init_words; w++)
+      cs_move32_to(b, cs_scratch_reg32(b, 2 + w), data);
+
+   for (uint32_t off = 0; off < (uint32_t)range; ) {
+      const uint32_t chunk_words = MIN2(max_words, ((uint32_t)range - off) / 4u);
+      struct cs_index d0 = cs_scratch_reg_tuple(b, 2, chunk_words);
+      cs_store(b, d0, dst_ptr, BITFIELD_MASK(chunk_words), (int32_t)off);
+      off += chunk_words * 4u;
+   }
+   cs_flush_stores(b);
+
+   return true;
+}
+
+static bool
+csf_try_update_buffer_inline(struct panvk_cmd_buffer *cmdbuf,
+                             uint64_t addr, VkDeviceSize dataSize,
+                             const void *pData)
+{
+   if (!panvk_csf_inline_copy_enabled() || !dataSize || dataSize > 256 ||
+       ((addr | dataSize) & 3ULL))
+      return false;
+
+   struct cs_builder *b = panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_COMPUTE);
+   struct cs_index dst_ptr = cs_scratch_reg64(b, 0);
+
+#if PAN_ARCH >= 12
+   const uint32_t max_words = 16u;
+#else
+   const uint32_t max_words = 8u;
+#endif
+   const uint32_t *words = (const uint32_t *)pData;
+   const uint32_t total_words = (uint32_t)(dataSize / 4u);
+
+   cs_move64_to(b, dst_ptr, addr);
+   for (uint32_t w_off = 0; w_off < total_words; ) {
+      const uint32_t n = MIN2(max_words, total_words - w_off);
+      for (uint32_t i = 0; i < n; i++)
+         cs_move32_to(b, cs_scratch_reg32(b, 2 + i), words[w_off + i]);
+      struct cs_index d0 = cs_scratch_reg_tuple(b, 2, n);
+      cs_store(b, d0, dst_ptr, BITFIELD_MASK(n), (int32_t)(w_off * 4u));
+      cs_flush_stores(b);
+      w_off += n;
+   }
+
+   return true;
+}
+#endif /* PAN_ARCH >= 10 */
+
 VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdCopyMemoryKHR)(VkCommandBuffer commandBuffer,
                                  const VkCopyDeviceMemoryInfoKHR* pCopyMemoryInfo)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+#if PAN_ARCH >= 10
+   if (unlikely(cmdbuf->state.deferred_rp.active &&
+                cmdbuf->state.deferred_rp.has_pending_barrier))
+      panvk_per_arch(flush_deferred_rp_end)(cmdbuf);
+   if (csf_try_copy_memory_inline(cmdbuf, pCopyMemoryInfo))
+      return;
+#endif
    struct panvk_cmd_meta_compute_save_ctx save = {0};
 
    panvk_per_arch(meta_compute_start)(cmdbuf, &save);
@@ -1016,6 +1499,15 @@ panvk_per_arch(CmdCopyMemoryToImageKHR)(
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    VK_FROM_HANDLE(panvk_image, img, pCopyMemoryInfo->image);
+#if PAN_ARCH >= 10
+   panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, &img->vk);
+   if (unlikely(cmdbuf->state.deferred_rp.active &&
+                (cmdbuf->state.deferred_rp.has_pending_barrier ||
+                 copy_to_image_use_gfx_pipeline(img) ||
+                 panvk_deferred_rp_uses_image(&cmdbuf->state.deferred_rp,
+                                              &img->vk))))
+      panvk_per_arch(flush_deferred_rp_end)(cmdbuf);
+#endif
 
    /* Early out if this operation was lowered. */
    if (lower_copy_memory_to_image(commandBuffer, pCopyMemoryInfo))
@@ -1098,6 +1590,12 @@ panvk_per_arch(CmdCopyImageToMemoryKHR)(
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    VK_FROM_HANDLE(panvk_image, img, pCopyMemoryInfo->image);
 #if PAN_ARCH >= 10
+   panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, &img->vk);
+   if (unlikely(cmdbuf->state.deferred_rp.active &&
+                (cmdbuf->state.deferred_rp.has_pending_barrier ||
+                 panvk_deferred_rp_uses_image(&cmdbuf->state.deferred_rp,
+                                              &img->vk))))
+      panvk_per_arch(flush_deferred_rp_end)(cmdbuf);
    if (is_u_tiled_compressed_image(img)) {
       copy_u_tiled_compressed_mem_image(cmdbuf, pCopyMemoryInfo, false);
       return;
@@ -1126,6 +1624,14 @@ panvk_per_arch(cmd_fill_buffer_addr)(VkCommandBuffer commandBuffer,
    uint64_t range = size & ~3ULL;
    if (!range)
       return;
+
+#if PAN_ARCH >= 10
+   if (unlikely(cmdbuf->state.deferred_rp.active &&
+                cmdbuf->state.deferred_rp.has_pending_barrier))
+      panvk_per_arch(flush_deferred_rp_end)(cmdbuf);
+   if (csf_try_fill_buffer_inline(cmdbuf, addr, range, data))
+      return;
+#endif
 
    const uint32_t max_wg = phys_dev->vk.properties.maxComputeWorkGroupCount[0];
    struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
@@ -1182,6 +1688,15 @@ panvk_per_arch(CmdUpdateBuffer)(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+#if PAN_ARCH >= 10
+   if (unlikely(cmdbuf->state.deferred_rp.active &&
+                cmdbuf->state.deferred_rp.has_pending_barrier))
+      panvk_per_arch(flush_deferred_rp_end)(cmdbuf);
+   VK_FROM_HANDLE(panvk_buffer, buffer, dstBuffer);
+   if (csf_try_update_buffer_inline(
+          cmdbuf, panvk_buffer_gpu_ptr(buffer, dstOffset), dataSize, pData))
+      return;
+#endif
    struct panvk_cmd_meta_compute_save_ctx save = {0};
 
    panvk_per_arch(meta_compute_start)(cmdbuf, &save);
@@ -1271,6 +1786,18 @@ panvk_per_arch(CmdCopyImage2)(VkCommandBuffer commandBuffer,
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    VK_FROM_HANDLE(panvk_image, src_img, pCopyImageInfo->srcImage);
    VK_FROM_HANDLE(panvk_image, dst_img, pCopyImageInfo->dstImage);
+#if PAN_ARCH >= 10
+   panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, &src_img->vk);
+   panvk_per_arch(cmd_flush_deferred_clears)(cmdbuf, &dst_img->vk);
+   if (unlikely(cmdbuf->state.deferred_rp.active &&
+                (cmdbuf->state.deferred_rp.has_pending_barrier ||
+                 copy_to_image_use_gfx_pipeline(dst_img) ||
+                 panvk_deferred_rp_uses_image(&cmdbuf->state.deferred_rp,
+                                              &src_img->vk) ||
+                 panvk_deferred_rp_uses_image(&cmdbuf->state.deferred_rp,
+                                              &dst_img->vk))))
+      panvk_per_arch(flush_deferred_rp_end)(cmdbuf);
+#endif
 
    /* Early out if this operation was lowered. */
    if (lower_copy_image(commandBuffer, pCopyImageInfo))

@@ -292,6 +292,11 @@ struct panvk_cmd_graphics_state {
 
    struct {
       struct panvk_blend_info info;
+#if PAN_ARCH >= 10
+      bool emitted;
+      bool emitted_has_fs;
+      uint32_t emitted_rt_outputs;
+#endif
    } cb;
 
    struct panvk_rendering_state render;
@@ -307,6 +312,17 @@ struct panvk_cmd_graphics_state {
    uint32_t active_vp_idx;
    uint32_t csf_dirty_sets;
    bool csf_dirty_sets_valid;
+   uint64_t csf_push_set_dirty_descs;
+   bool csf_push_set_dirty_valid;
+   struct {
+      struct mali_depth_stencil_packed packed;
+      uint64_t gpu;
+      bool valid;
+   } zsd_cache;
+   struct {
+      uint32_t vals[3];
+      uint8_t valid_mask;
+   } dcd_cache;
    struct panvk_frag_written frag_written;
 #endif
 
@@ -331,6 +347,8 @@ struct panvk_cmd_graphics_state {
    do {                                                                        \
       BITSET_ONES((__cmdbuf)->state.gfx.dirty);                                \
       (__cmdbuf)->state.gfx.csf_dirty_sets_valid = false;                      \
+      (__cmdbuf)->state.gfx.zsd_cache.valid = false;                           \
+      (__cmdbuf)->state.gfx.dcd_cache.valid_mask = 0;                          \
       (__cmdbuf)->state.gfx.fs.unused = false;                                 \
    } while (0)
 #else
@@ -340,11 +358,10 @@ struct panvk_cmd_graphics_state {
 
 #define set_gfx_sysval(__cmdbuf, __dirty, __name, __val)                       \
    do {                                                                        \
-      struct panvk_graphics_sysvals __new_sysval;                              \
-      __new_sysval.__name = __val;                                             \
-      if (memcmp(&(__cmdbuf)->state.gfx.sysvals.__name, &__new_sysval.__name,  \
-                 sizeof(__new_sysval.__name))) {                               \
-         (__cmdbuf)->state.gfx.sysvals.__name = __new_sysval.__name;           \
+      __typeof__((__cmdbuf)->state.gfx.sysvals.__name) __new_val = (__val);    \
+      if (memcmp(&(__cmdbuf)->state.gfx.sysvals.__name, &__new_val,            \
+                 sizeof(__new_val))) {                                         \
+         (__cmdbuf)->state.gfx.sysvals.__name = __new_val;                     \
          BITSET_SET_RANGE(__dirty, sysval_fau_start(graphics, __name),         \
                           sysval_fau_end(graphics, __name));                   \
       }                                                                        \

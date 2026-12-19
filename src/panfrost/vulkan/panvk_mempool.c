@@ -75,6 +75,9 @@ panvk_bo_pool_give_to_cache(struct panvk_bo_pool *bo_pool, unsigned keep)
       list_addtail(&bo->node, &give);
    }
 
+   if (given == 0 && p_atomic_read(&cache->count) == 0)
+      return;
+
    const uint64_t now = os_time_get_nano();
 
    simple_mtx_lock(&cache->lock);
@@ -289,6 +292,14 @@ panvk_pool_init(struct panvk_pool *pool, struct panvk_device *dev,
 {
    memset(pool, 0, sizeof(*pool));
    pool->props = *props;
+   if ((pool->props.create_flags & PAN_KMOD_BO_FLAG_WB_MMAP) &&
+       !(pool->props.create_flags &
+         (PAN_KMOD_BO_FLAG_GPU_UNCACHED | PAN_KMOD_BO_FLAG_NO_MMAP |
+          PAN_KMOD_BO_FLAG_EXECUTABLE)) &&
+       (dev->kmod.dev->props.is_io_coherent ||
+        (dev->kmod.dev->props.supported_bo_flags &
+         PAN_KMOD_BO_FLAG_IO_COHERENT)))
+      pool->props.create_flags |= PAN_KMOD_BO_FLAG_IO_COHERENT;
    simple_mtx_init(&pool->lock, mtx_plain);
    pan_pool_init(&pool->base, pool->props.slab_size);
    pool->dev = dev;
@@ -355,7 +366,8 @@ void
 panvk_pool_flush_maps(struct panvk_pool *pool)
 {
    /* Don't walk the buffers if we know the synchronization is not needed. */
-   if (!(pool->props.create_flags & PAN_KMOD_BO_FLAG_WB_MMAP))
+   if (!(pool->props.create_flags & PAN_KMOD_BO_FLAG_WB_MMAP) ||
+       (pool->props.create_flags & PAN_KMOD_BO_FLAG_IO_COHERENT))
       return;
 
    list_for_each_entry(struct panvk_priv_bo, bo, &pool->bos, node) {
@@ -377,7 +389,8 @@ void
 panvk_pool_invalidate_maps(struct panvk_pool *pool)
 {
    /* Don't walk the buffers if we know the synchronization is not needed. */
-   if (!(pool->props.create_flags & PAN_KMOD_BO_FLAG_WB_MMAP))
+   if (!(pool->props.create_flags & PAN_KMOD_BO_FLAG_WB_MMAP) ||
+       (pool->props.create_flags & PAN_KMOD_BO_FLAG_IO_COHERENT))
       return;
 
    list_for_each_entry(struct panvk_priv_bo, bo, &pool->bos, node)

@@ -478,6 +478,8 @@ struct panvk_cs_state {
     * as having new unwaited work. */
    void *last_barrier_chunk;
    uint32_t last_barrier_pos;
+   void *last_inline_copy_chunk;
+   uint32_t last_inline_copy_pos;
 
    struct cs_tracing_ctx tracing;
 };
@@ -620,6 +622,55 @@ struct panvk_cond_render_state {
    enum mali_cs_condition exec_cond;
 };
 
+#define PANVK_MAX_DEFERRED_CLEARS 4
+
+struct panvk_deferred_clear {
+   bool valid;
+   bool is_depth;
+   bool has_stencil;
+   const struct vk_image *image;
+   VkFormat format;
+   uint32_t mip_level;
+   uint32_t array_layer;
+   VkRect2D render_area;
+   VkRenderingAttachmentInfo att;
+   VkRenderingAttachmentInfo s_att;
+};
+
+struct panvk_deferred_rp_att {
+   const struct vk_image *image;
+   VkFormat format;
+   uint32_t mip_level;
+   uint32_t array_layer;
+   VkAttachmentStoreOp store_op;
+};
+
+struct panvk_deferred_rp {
+   bool active;
+   bool mergeable;
+   bool strict_att_layouts;
+   bool rp_writes_global;
+   bool has_pending_barrier;
+   VkMemoryBarrier2 pending_barrier;
+   uint32_t color_att_count;
+   VkRect2D render_area;
+   struct panvk_deferred_rp_att colors[PAN_MAX_RTS];
+   bool has_depth;
+   struct panvk_deferred_rp_att depth;
+   bool has_stencil;
+   struct panvk_deferred_rp_att stencil;
+};
+
+#define PANVK_MAX_DEFERRED_BLIT_BARRIERS 2
+
+struct panvk_deferred_blit {
+   bool active;
+   VkBlitImageInfo2 info;
+   VkImageBlit2 region;
+   uint32_t barrier_count;
+   VkImageMemoryBarrier2 barriers[PANVK_MAX_DEFERRED_BLIT_BARRIERS];
+};
+
 struct panvk_cmd_buffer {
    struct vk_command_buffer vk;
    VkCommandBufferUsageFlags flags;
@@ -641,10 +692,16 @@ struct panvk_cmd_buffer {
       bool contains_timestamp_queries;
       bool uses_poly_heap;
       bool contains_event_waits;
+      bool skip_vt_clean;
+      bool vt_writes_global;
+      bool vt_has_unwaited_writes;
+      bool frag_lsc_dirty;
       uint8_t work_subqueues;
+      uint32_t final_sync_points[PANVK_SUBQUEUE_COUNT];
       uint8_t barrier_unsynced_src[PANVK_SUBQUEUE_COUNT];
       uint8_t barrier_ro_l1_dirty;
       uint8_t barrier_push_ubo_dirty;
+      bool ro_l1_populated;
       uint64_t draw_count;
       struct panvk_event_ref *events;
       uint32_t event_count;
@@ -652,8 +709,69 @@ struct panvk_cmd_buffer {
 
       struct panvk_cond_render_state cond_render;
       struct panvk_pipeline_stats_state pipeline_stats;
+
+      struct panvk_deferred_clear deferred_clears[PANVK_MAX_DEFERRED_CLEARS];
+      uint32_t deferred_clear_count;
+      bool deferred_clear_saw_barrier;
+      bool in_rendering;
+      struct panvk_deferred_clear active_clear_candidates[2];
+      uint32_t active_clear_candidate_count;
+      struct panvk_deferred_rp deferred_rp;
+      struct panvk_deferred_blit deferred_blit;
+      VkImageView meta_downscale_dst_view;
+      VkImageLayout meta_downscale_dst_layout;
+      bool meta_downscale_active;
    } state;
 };
+
+void panvk_per_arch(flush_deferred_clears_for_image)(
+   struct panvk_cmd_buffer *cmdbuf, const struct vk_image *image);
+
+void panvk_per_arch(flush_deferred_rp_end)(struct panvk_cmd_buffer *cmdbuf);
+
+void panvk_per_arch(flush_deferred_blit)(struct panvk_cmd_buffer *cmdbuf);
+
+static inline bool
+panvk_deferred_rp_uses_image(const struct panvk_deferred_rp *rp,
+                             const struct vk_image *image)
+{
+   if (!rp->active || !image)
+      return false;
+   for (uint32_t i = 0; i < rp->color_att_count; i++) {
+      if (rp->colors[i].image == image)
+         return true;
+   }
+   if (rp->has_depth && rp->depth.image == image)
+      return true;
+   if (rp->has_stencil && rp->stencil.image == image)
+      return true;
+   return false;
+}
+
+static inline void
+panvk_per_arch(cmd_flush_deferred_blit)(struct panvk_cmd_buffer *cmdbuf)
+{
+   if (unlikely(cmdbuf->state.deferred_blit.active))
+      panvk_per_arch(flush_deferred_blit)(cmdbuf);
+}
+
+static inline void
+panvk_per_arch(cmd_flush_deferred_rp_end)(struct panvk_cmd_buffer *cmdbuf)
+{
+   if (unlikely(cmdbuf->state.deferred_rp.active))
+      panvk_per_arch(flush_deferred_rp_end)(cmdbuf);
+   if (unlikely(cmdbuf->state.deferred_blit.active))
+      panvk_per_arch(flush_deferred_blit)(cmdbuf);
+}
+
+static inline void
+panvk_per_arch(cmd_flush_deferred_clears)(struct panvk_cmd_buffer *cmdbuf,
+                                          const struct vk_image *image)
+{
+   if (unlikely(cmdbuf->state.deferred_clear_count > 0 &&
+                !cmdbuf->state.in_rendering))
+      panvk_per_arch(flush_deferred_clears_for_image)(cmdbuf, image);
+}
 
 static inline void
 panvk_cs_add_u64_const(struct cs_builder *b, struct cs_index val,
@@ -1082,6 +1200,7 @@ panvk_get_subqueue_stages(enum panvk_subqueue_id subqueue)
              VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
              VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
              VK_PIPELINE_STAGE_2_COPY_BIT |
+             VK_PIPELINE_STAGE_2_CLEAR_BIT |
              VK_PIPELINE_STAGE_2_COPY_INDIRECT_BIT_KHR |
              VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT |
              VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT |
@@ -1152,9 +1271,12 @@ panvk_cs_barrier_state_reset_dirty(struct panvk_cmd_buffer *cmdbuf)
       cmdbuf->state.barrier_unsynced_src[i] = all;
       cs_state->last_barrier_chunk = cs_state->builder.cur_chunk.buffer.cpu;
       cs_state->last_barrier_pos = cs_state->builder.cur_chunk.pos;
+      cs_state->last_inline_copy_chunk = NULL;
+      cs_state->last_inline_copy_pos = 0;
    }
    cmdbuf->state.barrier_ro_l1_dirty = all;
    cmdbuf->state.barrier_push_ubo_dirty = all;
+   cmdbuf->state.ro_l1_populated = true;
 }
 
 VkResult panvk_per_arch(cmd_init_poly_heap)(struct panvk_cmd_buffer *cmdbuf);

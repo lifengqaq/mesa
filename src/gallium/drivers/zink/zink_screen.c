@@ -1124,6 +1124,8 @@ zink_init_screen_caps(struct zink_screen *screen)
       caps->max_texture_array_layers : 0;
    caps->sparse_texture_full_array_cube_mipmaps =
       screen->info.feats.features.sparseResidencyImage2D;
+   if (screen->info.driver_props.driverID == VK_DRIVER_ID_MESA_PANVK)
+      caps->generate_mipmap = true;
    caps->query_sparse_texture_residency =
       screen->info.feats.features.sparseResidency2Samples &&
       screen->info.feats.features.shaderResourceResidency;
@@ -3665,13 +3667,16 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
    }
 
    setup_renderdoc(screen);
-   /* PanVK kbase vkQueueSubmit is a ~13 us userspace doorbell write; offloading
-    * it to the zfq thread adds hundreds of microseconds of futex ping-pong on
-    * synchronous Wayland/X11 kopper presents.  Default to direct submit unless
-    * GALLIUM_THREAD is explicitly requested. */
+   /* PanVK kbase command recording and vkQueueSubmit (~3-13 us userspace
+    * doorbell write) are lightweight enough that Gallium threaded_context
+    * (gdrv0) and threaded_submit (zfq) add heavy big.LITTLE futex ping-pong
+    * and cache thrashing on both synchronous offscreen and windowed presents.
+    * Default to direct recording/submit unless GALLIUM_THREAD is requested. */
    if (zink_driverid(screen) == VK_DRIVER_ID_MESA_PANVK &&
-       !os_get_option("GALLIUM_THREAD"))
+       !os_get_option("GALLIUM_THREAD")) {
+      screen->threaded = false;
       screen->threaded_submit = false;
+   }
    if (screen->threaded_submit && !util_queue_init(&screen->flush_queue, "zfq", 8, 1, UTIL_QUEUE_INIT_RESIZE_IF_FULL, screen)) {
       if (!screen->driver_name_is_inferred)
          mesa_loge("zink: Failed to create flush queue.\n");
@@ -3886,6 +3891,10 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
       case VK_DRIVER_ID_MESA_VENUS:
       /* db descriptor mode is known to be broken on IMG proprietary drivers */
       case VK_DRIVER_ID_IMAGINATION_PROPRIETARY:
+      /* On PanVK CSF, push descriptors unlock CPU-side FAU push-UBO resolution
+       * (avoiding GPU descriptor loads, waits, and CSF branches per draw) and
+       * eliminate per-draw vkGetDescriptorEXT overhead. */
+      case VK_DRIVER_ID_MESA_PANVK:
          zink_descriptor_mode = ZINK_DESCRIPTOR_MODE_LAZY;
 	 break;
       default:
