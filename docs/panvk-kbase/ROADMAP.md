@@ -2,7 +2,7 @@
 
 # Roadmap & Upstream Mesa Diff
 
-Tracks current work items and major differences from upstream Mesa.
+Tracks current work items and major differences from upstream Mesa. A clean-room KRAID/kbase optimization backlog with priorities and A/B acceptance criteria is in [CLEANROOM-BACKLOG.md](CLEANROOM-BACKLOG.md).
 
 ---
 

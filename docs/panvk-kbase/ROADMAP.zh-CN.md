@@ -2,7 +2,7 @@
 
 # 路线图与上游 Mesa 对比
 
-本页跟踪当前开发事项的完成状态，以及与上游 Mesa 的主要差异。
+本页跟踪当前开发事项的完成状态，以及与上游 Mesa 的主要差异。KRAID/kbase clean-room 优化任务、优先级和 A/B 验收标准见 [CLEANROOM-BACKLOG.zh-CN.md](CLEANROOM-BACKLOG.zh-CN.md)。
 
 ---
 

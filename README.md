@@ -89,5 +89,6 @@ MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink glmark2 -s 800x600
 | [docs/panvk-kbase/STATUS.md](docs/panvk-kbase/STATUS.md) | EN / [中文](docs/panvk-kbase/STATUS.zh-CN.md) | Current release, verified numbers, Vulkan capability matrix |
 | [docs/panvk-kbase/CHANGELOG.md](docs/panvk-kbase/CHANGELOG.md) | EN / [中文](docs/panvk-kbase/CHANGELOG.zh-CN.md) | Release history and SHA-256 replacement chain |
 | [docs/panvk-kbase/ROADMAP.md](docs/panvk-kbase/ROADMAP.md) | EN / [中文](docs/panvk-kbase/ROADMAP.zh-CN.md) | Work items and upstream Mesa diff notes |
+| [docs/panvk-kbase/CLEANROOM-BACKLOG.md](docs/panvk-kbase/CLEANROOM-BACKLOG.md) | EN / [中文](docs/panvk-kbase/CLEANROOM-BACKLOG.zh-CN.md) | KRAID/kbase optimization tasks and A/B acceptance plan |
 | [docs/panvk-kbase/LICENSING.md](docs/panvk-kbase/LICENSING.md) | EN / 中文 | MIT license policy, SPDX headers, third-party dependencies |
 | [Alhkxsj/panvk-kbase-validation](https://github.com/Alhkxsj/panvk-kbase-validation) | EN / 中文 | Standalone on-device acceptance, RT probe, DVFS/DDR, and VVL suite |

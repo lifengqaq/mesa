@@ -118,5 +118,6 @@ cd panvk-kbase-validation && make && ./scripts/run-acceptance.sh --fast /tmp/acc
 | [STATUS.zh-CN.md](STATUS.zh-CN.md) | 当前装机版本（`20261207-1`）、相对 `20261206-9` 的新增内容、实测数据与特性覆盖表 |
 | [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md) | 历史版本变更记录与 SHA-256 替换链 |
 | [ROADMAP.zh-CN.md](ROADMAP.zh-CN.md) | 待办事项与上游 Mesa 对比记录 |
+| [CLEANROOM-BACKLOG.zh-CN.md](CLEANROOM-BACKLOG.zh-CN.md) | KRAID/kbase 优化任务、优先级和 A/B 验收规范 |
 | [LICENSING.md](LICENSING.md) | MIT 许可证说明、SPDX 文件头规范与第三方依赖 |
 | [Alhkxsj/panvk-kbase-validation](https://github.com/Alhkxsj/panvk-kbase-validation) | 配套真机验收、光追基准、DVFS/DDR 与 VVL 测试套件 |

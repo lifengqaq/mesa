@@ -16,6 +16,7 @@ This directory holds the technical documentation for the PanVK `mali_kbase` CSF 
 | [STATUS.md](STATUS.md) | EN / [中文](STATUS.zh-CN.md) | Installed release (`20261207-1`), post-`20261206-9` changes, benchmark summary, Vulkan 1.4 feature matrix |
 | [CHANGELOG.md](CHANGELOG.md) | EN / [中文](CHANGELOG.zh-CN.md) | Chronological release notes and SHA-256 replacement chain |
 | [ROADMAP.md](ROADMAP.md) | EN / [中文](ROADMAP.zh-CN.md) | Active work items and upstream Mesa diff notes |
+| [CLEANROOM-BACKLOG.md](CLEANROOM-BACKLOG.md) | EN / [中文](CLEANROOM-BACKLOG.zh-CN.md) | KRAID/kbase optimization tasks and A/B acceptance plan |
 | [LICENSING.md](LICENSING.md) | EN / 中文 | MIT licensing, SPDX header rules, third-party dependencies |
 
 ## Companion Repositories
